@@ -1,0 +1,66 @@
+# 450 mm quad: the classic "learn autonomy" platform (F450 / X500 class).
+# Typical parts: 450 mm frame, 2216 920KV motors, 10x4.5 props, 4S 5000 mAh,
+# Pixhawk-class FC, separate 30 A ESCs, NVIDIA Jetson Orin Nano Super.
+
+name: quad450_jetson
+description: 450 mm 4S quad, Jetson Orin Nano Super, room for gimbal and sensors
+
+frame:
+  layout: quad_x
+  motor_spacing_mm: 450
+  body_size_mm: [160, 160, 70]
+  leg_height_mm: 120           # tall landing gear protects the camera
+  mass_g: 300
+
+motor:
+  type: brushless
+  kv: 920
+  resistance_mohm: 250          # incl. ESC + wiring losses; fits ~1.2 kg max thrust
+  no_load_current_a: 0.5
+  time_constant_ms: 40         # bigger props spin up slower
+  mass_g: 70
+  diameter_mm: 28
+
+propeller:
+  diameter_in: 10
+  pitch_in: 4.5
+  blades: 2
+  mass_g: 12
+  ct: 0.11                     # APC-style 10x4.5 static data
+  cp: 0.047
+
+battery:
+  cells: 4
+  capacity_mah: 5000
+  internal_resistance_mohm: 20
+  c_rating: 50
+  mass_g: 520
+
+camera:
+  name: IMX219 CSI camera
+  mass_g: 15
+  tilt_deg: -20                # looking slightly down, good for tracking ground targets
+  fov_deg: 90
+  resolution: [640, 480]
+  power_w: 1.0
+
+compute:
+  name: Jetson Orin Nano Super (carrier + fan)
+  mass_g: 200
+  power_w: 15.0
+
+components:
+  - { name: Pixhawk-class FC, mass_g: 40, power_w: 1.5 }
+  - { name: ESC 30A x4, mass_g: 100 }
+  - { name: GPS + compass, mass_g: 35, power_w: 0.5 }
+  - { name: power module + BEC, mass_g: 30 }
+  - { name: RC receiver, mass_g: 5, power_w: 0.3 }
+  - { name: telemetry radio, mass_g: 20, power_w: 1.0 }
+  - { name: wiring + mounts, mass_g: 60 }
+
+fc:
+  max_angle_deg: 30
+  max_yaw_rate_dps: 120
+  max_climb_mps: 2.5
+  max_descent_mps: 1.5
+  takeoff_altitude_m: 2.0

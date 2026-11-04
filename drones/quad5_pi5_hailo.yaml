@@ -1,0 +1,66 @@
+# 5-inch quad with an onboard CV computer.
+# Typical parts: 5" carbon frame, 2306 2450KV motors, 5.1x4.3x3 props, 4S LiPo,
+# F405 FC + 4-in-1 ESC stack, Raspberry Pi 5 + AI HAT+ (Hailo-8L, 13 TOPS).
+#
+# Every number here is editable: change the motor or battery and run
+#   drone-sim info quad5_pi5_hailo
+# to see the new thrust-to-weight, hover throttle and flight time.
+
+name: quad5_pi5_hailo
+description: 5" 4S quad, Raspberry Pi 5 + Hailo-8L AI HAT+ for onboard YOLO
+
+frame:
+  layout: quad_x
+  motor_spacing_mm: 225        # diagonal motor-to-motor ("wheelbase")
+  body_size_mm: [120, 70, 45]  # central stack incl. Pi: length, width, height
+  leg_height_mm: 18
+  mass_g: 130                  # plates + arms + standoffs + screws
+
+motor:
+  type: brushless
+  kv: 2450
+  resistance_mohm: 70          # winding + ESC
+  no_load_current_a: 1.2
+  time_constant_ms: 15         # rpm response; small 5" motors are fast
+  mass_g: 32
+  diameter_mm: 28
+
+propeller:
+  diameter_in: 5.1
+  pitch_in: 4.3
+  blades: 3
+  mass_g: 4.5
+  # ct: 0.17                   # uncomment to use measured coefficients instead of estimates
+  # cp: 0.09
+
+battery:
+  cells: 4
+  capacity_mah: 2200
+  internal_resistance_mohm: 20 # whole pack
+  c_rating: 75
+  mass_g: 235
+
+camera:
+  name: Raspberry Pi Camera Module 3 Wide
+  mass_g: 5
+  tilt_deg: 10                 # slight uptilt, like an FPV camera
+  fov_deg: 102
+  resolution: [640, 360]
+  power_w: 1.0
+
+compute:
+  name: Raspberry Pi 5 + AI HAT+ (Hailo-8L)
+  mass_g: 85                   # board + HAT + active cooler
+  power_w: 9.0
+
+components:
+  - { name: FC + 4-in-1 ESC stack (F405), mass_g: 25, power_w: 1.0 }
+  - { name: ELRS receiver, mass_g: 2, power_w: 0.3 }
+  - { name: GPS M10, mass_g: 10, power_w: 0.3 }
+  - { name: 5V 5A BEC for the Pi, mass_g: 10 }
+  - { name: wiring + mounts + straps, mass_g: 25 }
+
+fc:
+  max_angle_deg: 35
+  max_yaw_rate_dps: 200
+  max_climb_mps: 3.0
