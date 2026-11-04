@@ -1,0 +1,12 @@
+# Axis map for an RC transmitter in USB joystick mode (EdgeTX / OpenTX).
+# Run `drone-sim joystick`, move each stick and switch, and write down which axis moves.
+# Use: drone-sim fly --input rc --rc-map configs/rc_edgetx.yaml
+
+roll: 0       # CH1 aileron
+pitch: 1      # CH2 elevator
+throttle: 2   # CH3
+yaw: 3        # CH4 rudder
+arm: 4        # CH5: a two-position switch (high = armed)
+mode: 5       # CH6: low = ANGLE, mid/high = ALT_HOLD; set to null if unused
+invert: []    # e.g. [pitch] if forward stick flies backwards
+deadzone: 0.02
