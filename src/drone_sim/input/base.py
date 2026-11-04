@@ -22,6 +22,8 @@ class Command(Enum):
     PAUSE = auto()
     HELP = auto()
     MISSION = auto()  # start / stop the autonomous mission (precision landing)
+    HUD_MODE = auto()  # full / minimal / no HUD
+    FULLSCREEN = auto()
     QUIT = auto()
 
 

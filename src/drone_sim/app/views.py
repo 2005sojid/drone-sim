@@ -15,16 +15,26 @@ import numpy as np
 
 from drone_sim.physics.scene import FPV_CAMERA
 from drone_sim.physics.world import DroneState
-from drone_sim.sensors.camera import close_renderer
+from drone_sim.sensors.camera import close_renderer, open_renderer
 
 VIEWS = ("chase", "fpv", "pilot")
 PROP_GROUP = 1
 
 
 class ViewRenderer:
-    def __init__(self, model: mujoco.MjModel, width: int, height: int, arm_length: float):
+    def __init__(
+        self,
+        model: mujoco.MjModel,
+        width: int,
+        height: int,
+        arm_length: float,
+        samples: int = 4,
+        shadow: int = 4096,
+        shadow_range_m: float | None = None,
+    ):
         self.model = model
-        self.renderer = mujoco.Renderer(model, height=height, width=width)
+        self.renderer = open_renderer(model, width, height, samples, shadow, shadow_range_m)
+        self._settings = (width, height, samples, shadow, shadow_range_m)
         self.width, self.height = width, height
         self.cam = mujoco.MjvCamera()
         self.cam.type = mujoco.mjtCamera.mjCAMERA_FREE
@@ -38,6 +48,19 @@ class ViewRenderer:
 
     def close(self) -> None:
         close_renderer(self.renderer)
+
+    def configure(
+        self, width: int, height: int, samples: int, shadow: int, shadow_range_m=None
+    ) -> None:
+        """Change size or quality. The camera smoothing state is kept, so the view does not
+        jump when the window is resized."""
+        settings = (width, height, samples, shadow, shadow_range_m)
+        if settings == self._settings:
+            return
+        close_renderer(self.renderer)
+        self.renderer = open_renderer(self.model, width, height, samples, shadow, shadow_range_m)
+        self.width, self.height = width, height
+        self._settings = settings
 
     def reset_smoothing(self) -> None:
         self._yaw = None

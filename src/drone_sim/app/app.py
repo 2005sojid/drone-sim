@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import os
+import sys
+import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -23,7 +26,8 @@ class AppOptions:
     input: str = "auto"  # auto | keyboard | gamepad | rc
     rc_map: str | None = None
     mode: FlightMode = FlightMode.ALT_HOLD
-    size: tuple[int, int] = (1280, 720)
+    size: tuple[int, int] | None = None  # None: 85 % of the screen (1280x720 headless)
+    quality: str = "auto"  # auto | low | medium | high (window graphics only)
     view: str = "chase"
     script: str | None = None  # "demo": fly a pre-recorded route
     headless: bool = False  # no window; run as fast as possible (recording, CI)
@@ -45,17 +49,27 @@ class FlightApp:
         if opts.headless:
             os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
             os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
-        import pygame  # imported late so SDL_VIDEODRIVER takes effect
+        if sys.platform == "win32":
+            # Without this Windows stretches the window on laptops with 125-150 % display
+            # scaling, and everything (text included) comes out blurry.
+            os.environ.setdefault("SDL_WINDOWS_DPI_AWARENESS", "permonitorv2")
+        import pygame  # imported late so the SDL hints above take effect
 
-        from drone_sim.app.hud import Hud
+        from drone_sim.app.hud import HUD_MODES, Hud
+        from drone_sim.app.quality import QUALITY_CHOICES
         from drone_sim.app.views import VIEWS, ViewRenderer
         from drone_sim.input import KeyboardInput, RcMap, demo_flight, detect_devices
 
+        if opts.quality not in QUALITY_CHOICES:
+            raise ValueError(f"unknown quality '{opts.quality}' (available: {QUALITY_CHOICES})")
         self.pg = pygame
         self.opts = opts
         pygame.init()
+        size = opts.size or ((1280, 720) if opts.headless else default_window_size(pygame))
+        self._windowed_size = size
+        self.fullscreen = False
         flags = 0 if opts.headless else pygame.RESIZABLE
-        self.screen = pygame.display.set_mode(opts.size, flags)
+        self.screen = pygame.display.set_mode(size, flags)
         pygame.display.set_caption(f"drone-sim - {opts.profile}")
         self.clock = pygame.time.Clock()
 
@@ -71,8 +85,16 @@ class FlightApp:
         self.views = VIEWS
         self.view = opts.view
         self._view_renderer_cls = ViewRenderer
-        self._renderers: dict[tuple[int, int], ViewRenderer] = {}
+        self._renderers: dict[str, ViewRenderer] = {}  # "main", "inset"
         self.hud = Hud()
+        self.hud_modes = HUD_MODES
+        self.hud_mode = HUD_MODES[0]
+        self.quality = self._pick_quality(opts)
+        self._inset_img = None
+        self._inset_key = None
+        self._frame_no = 0
+        self._rtf_samples: deque = deque()
+        self.rtf = 1.0
 
         self.paused = False
         self.show_help = False
@@ -108,13 +130,38 @@ class FlightApp:
             print(f"input: no {wanted} found, falling back to keyboard")
         return self.keyboard
 
-    def _renderer(self, w: int, h: int):
-        key = (w, h)
-        if key not in self._renderers:
-            self._renderers[key] = self._view_renderer_cls(
-                self.vehicle.sim.model, w, h, self.vehicle.sim.airframe.arm_length
+    def _pick_quality(self, opts):
+        from drone_sim.app.quality import AdaptiveQuality, gl_renderer_name, preset_for_gpu
+        from drone_sim.sensors.camera import close_renderer, open_renderer
+
+        if opts.quality != "auto":
+            return AdaptiveQuality(opts.quality, enabled=False)
+        probe = open_renderer(self.vehicle.sim.model, 64, 64, 0, 256)
+        gpu = gl_renderer_name(probe)
+        close_renderer(probe)
+        start = preset_for_gpu(gpu)
+        print(f"graphics: {gpu or 'unknown GPU'} -> quality {start} (auto)")
+        return AdaptiveQuality(start, enabled=not opts.headless)
+
+    def _renderer(self, role: str, w: int, h: int):
+        """The renderer for ``role`` ("main" / "inset"), resized or re-created as needed."""
+        q = self.quality.preset
+        w, h = max(16, int(w)), max(16, int(h))
+        r = self._renderers.get(role)
+        if r is None:
+            r = self._view_renderer_cls(
+                self.vehicle.sim.model,
+                w,
+                h,
+                self.vehicle.sim.airframe.arm_length,
+                q.samples,
+                q.shadow,
+                q.shadow_range_m,
             )
-        return self._renderers[key]
+            self._renderers[role] = r
+        else:
+            r.configure(w, h, q.samples, q.shadow, q.shadow_range_m)
+        return r
 
     # ---- commands ----------------------------------------------------------------------
     def _apply(self, cmd: Command) -> None:
@@ -152,8 +199,24 @@ class FlightApp:
             self.view = self.views[(self.views.index(self.view) + 1) % len(self.views)]
         elif cmd is Command.PAUSE:
             self.paused = not self.paused
+        elif cmd is Command.HUD_MODE:
+            i = self.hud_modes.index(self.hud_mode)
+            self.hud_mode = self.hud_modes[(i + 1) % len(self.hud_modes)]
+        elif cmd is Command.FULLSCREEN:
+            self._toggle_fullscreen()
         elif cmd is Command.HELP:
             self.show_help = not self.show_help
+
+    def _toggle_fullscreen(self) -> None:
+        pg = self.pg
+        if self.opts.headless:
+            return
+        if self.fullscreen:
+            self.screen = pg.display.set_mode(self._windowed_size, pg.RESIZABLE)
+        else:
+            self._windowed_size = self.screen.get_size()
+            self.screen = pg.display.set_mode((0, 0), pg.FULLSCREEN)
+        self.fullscreen = not self.fullscreen
 
     # ---- autonomous mission ------------------------------------------------------------
     def _start_mission(self) -> None:
@@ -207,68 +270,114 @@ class FlightApp:
         for event in pg.event.get():
             if event.type == pg.QUIT:
                 self.running = False
-            elif event.type == pg.VIDEORESIZE and not self.opts.headless:
+            elif event.type == pg.VIDEORESIZE and not self.opts.headless and not self.fullscreen:
                 self.screen = pg.display.set_mode(event.size, pg.RESIZABLE)
             for cmd in self.keyboard.handle_event(event):
                 self._apply(cmd)
 
     def _render(self, dt: float) -> None:
-        pg = self.pg
+        from drone_sim.app.hud import HudFrame
+
         v = self.vehicle
         w, h = self.screen.get_size()
-        state = v.state
         self.screen.fill((0, 0, 0))
-
         if self.view == "fpv":
             cw, ch = v.cfg.camera.resolution
-            scale = min(w / cw, h / ch)
-            fw, fh = int(cw * scale) // 2 * 2, int(ch * scale) // 2 * 2
-            img = self._renderer(fw, fh).render(v.sim.data, "fpv", state, dt)
-            self.screen.blit(
-                pg.image.frombuffer(img.tobytes(), (fw, fh), "RGB"), ((w - fw) // 2, (h - fh) // 2)
-            )
-            inset_view = "chase"
+            k = min(w / cw, h / ch)
+            fw, fh = int(cw * k), int(ch * k)
+            self._draw_view("fpv", ((w - fw) // 2, (h - fh) // 2, fw, fh), dt)
         else:
-            img = self._renderer(w, h).render(v.sim.data, self.view, state, dt)
-            self.screen.blit(pg.image.frombuffer(img.tobytes(), (w, h), "RGB"), (0, 0))
-            inset_view = "fpv"
+            self._draw_view(self.view, (0, 0, w, h), dt)
 
         m = self.mission
-        if m is not None and m.vision.last_result is not None:
-            self.hud.draw_cv_inset(self.screen, m)
-        else:
-            self._inset(inset_view, w, h, dt)
+        inset = None
+        if self.hud_mode != "off":
+            inset = self._cv_inset(m) if m is not None else None
+            if inset is None:
+                inset = self._view_inset("chase" if self.view == "fpv" else "fpv", w, h, dt)
         self.hud.draw(
             self.screen,
-            v,
-            self.sticks,
-            view=self.view,
-            input_name=self.sticks_source.describe(),
-            flight_time=self.flight_time,
-            fps=self.clock.get_fps() if not self.opts.headless else self.opts.fps,
-            show_help=self.show_help,
-            paused=self.paused,
-            hint=state.time < 30.0 and self.opts.script is None and m is None,
+            HudFrame(
+                vehicle=v,
+                sticks=self.sticks,
+                view=self.view,
+                input_name=self.sticks_source.describe(),
+                flight_time=self.flight_time,
+                fps=self.clock.get_fps() if not self.opts.headless else self.opts.fps,
+                rtf=self.rtf,
+                paused=self.paused,
+                show_help=self.show_help,
+                hint=v.state.time < 30.0 and self.opts.script is None and m is None,
+                mode=self.hud_mode,
+                mission=m,
+                inset=inset,
+            ),
         )
-        if m is not None:
-            self.hud.draw_mission(self.screen, m)
+        self._frame_no += 1
 
-    def _inset(self, inset_view: str, w: int, h: int, dt: float) -> None:
-        """Picture-in-picture of the other view, bottom right."""
+    def _draw_view(self, view: str, rect: tuple[int, int, int, int], dt: float) -> None:
+        """Render a 3D view into ``rect`` (x, y, w, h), at the preset's render scale."""
         pg, v = self.pg, self.vehicle
-        state = v.state
-        iw = max(160, w // 4)
-        if inset_view == "fpv":
+        x, y, w, h = rect
+        k = self.quality.preset.render_scale
+        rw, rh = max(16, round(w * k)), max(16, round(h * k))
+        img = self._renderer("main", rw, rh).render(v.sim.data, view, v.state, dt)
+        surf = pg.image.frombuffer(img, (rw, rh), "RGB")
+        if (rw, rh) != (w, h):
+            surf = pg.transform.smoothscale(surf, (w, h))
+        self.screen.blit(surf, (x, y))
+
+    def _cv_inset(self, m):
+        """The frame exactly as the CV code received it, with its detection."""
+        from drone_sim.app.hud import Inset
+
+        res = m.vision.last_result
+        if res is None:
+            return None
+        obs = res.observation
+        age = (self.vehicle.state.time - res.frame.t_capture) * 1000
+        polygon = point = None
+        if obs is not None:
+            corners = np.asarray(obs.detection.corners, dtype=float)
+            polygon = [tuple(c) for c in corners]
+            point = tuple(corners.mean(axis=0))
+        return Inset(
+            image=res.frame.image,
+            title="CV input" if obs is not None else "CV input · no marker",
+            note=f"{age:.0f} ms old",
+            polygon=polygon,
+            point=point,
+            crosshair=True,
+        )
+
+    def _view_inset(self, view: str, w: int, h: int, dt: float):
+        """Picture-in-picture of the other view (rendered every ``inset_every`` frames)."""
+        from drone_sim.app.hud import Inset
+
+        v = self.vehicle
+        if view == "fpv":
             cw, ch = v.cfg.camera.resolution
-            ih = int(iw * ch / cw) // 2 * 2
+            aspect = cw / ch
         else:
-            ih = int(iw * 9 / 16) // 2 * 2
-        inset = self._renderer(iw, ih).render(v.sim.data, inset_view, state, dt)
-        x, y = w - iw - 12, h - ih - 12
-        self.screen.blit(pg.image.frombuffer(inset.tobytes(), (iw, ih), "RGB"), (x, y))
-        pg.draw.rect(self.screen, (220, 220, 230), (x - 1, y - 1, iw + 2, ih + 2), 1)
-        label = "FPV camera" if inset_view == "fpv" else "chase"
-        self.hud._text(self.screen, label, (x + 6, y + 4), (240, 240, 240), self.hud.f_small)
+            aspect = 16 / 9
+        iw, ih = self.hud.inset_size(w, h, aspect)
+        key = (view, iw, ih)
+        every = self.quality.preset.inset_every
+        if self._inset_img is None or key != self._inset_key or self._frame_no % every == 0:
+            self._inset_img = self._renderer("inset", iw, ih).render(v.sim.data, view, v.state, dt)
+            self._inset_key = key
+        return Inset(image=self._inset_img, title="FPV camera" if view == "fpv" else "Chase view")
+
+    def _update_rtf(self, sim_time: float) -> None:
+        """Simulated seconds per wall-clock second over the last ~2 s."""
+        now = time.perf_counter()
+        q = self._rtf_samples
+        q.append((now, sim_time))
+        while len(q) > 2 and now - q[0][0] > 2.0:
+            q.popleft()
+        wall = now - q[0][0]
+        if wall > 0.5:
+            self.rtf = (sim_time - q[0][1]) / wall
 
     def _record(self, dt: float) -> None:
         if not self.opts.record:
@@ -290,7 +399,15 @@ class FlightApp:
         frame_dt = 1.0 / opts.fps
         try:
             while self.running:
-                real_dt = frame_dt if opts.headless else min(self.clock.tick(opts.fps) / 1000, 0.1)
+                if opts.headless:
+                    real_dt = frame_dt
+                else:
+                    wall_dt = self.clock.tick(min(opts.fps, self.quality.preset.fps)) / 1000
+                    real_dt = min(wall_dt, 0.1)  # a stalled frame must not jump the sim
+                    changed = self.quality.update(wall_dt)
+                    if changed:
+                        fps = self.clock.get_fps()
+                        v.fc.say(f"graphics: {fps:.0f} fps, lowering quality to {changed}")
                 self._handle_events()
                 sticks, commands = self.sticks_source.read(real_dt, self._context())
                 for cmd in commands:
@@ -304,6 +421,11 @@ class FlightApp:
                 if not flying_mission:
                     v.set_sticks(sticks)
 
+                if self.paused or opts.headless:
+                    self._rtf_samples.clear()
+                    self.rtf = 1.0
+                else:
+                    self._update_rtf(v.state.time)
                 if not self.paused:
                     self._sim_accum += real_dt
                     n = int(self._sim_accum / v.dt)
@@ -372,3 +494,13 @@ def save_frames(frames: list[np.ndarray], path: str, fps: int) -> None:
         for i, f in enumerate(frames):
             Image.fromarray(f).save(out / f"frame_{i:05d}.png")
     print(f"recorded {len(frames)} frames -> {out}")
+
+
+def default_window_size(pygame) -> tuple[int, int]:
+    """16:9 window filling 85 % of the screen, so the HUD is drawn large and sharp."""
+    try:
+        dw, dh = pygame.display.get_desktop_sizes()[0]
+    except (pygame.error, IndexError, AttributeError):
+        return 1280, 720
+    w = max(960, int(min(dw * 0.85, dh * 0.85 * 16 / 9)))
+    return w // 2 * 2, int(w * 9 / 16) // 2 * 2

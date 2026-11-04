@@ -1,369 +1,645 @@
-"""Heads-up display drawn with pygame on top of the rendered view."""
+"""Heads-up display: cards around the edges, the 3D view stays free in the middle.
+
+Layout (design pixels at 1280x720, scaled with the window)::
+
+    ┌ status ┐                 ( attitude )                 ┌ battery ┐
+    ├ flight ┤                   messages                   ├ mission ┤
+    │        │                                              │         │
+    └ sticks · thrust · motors ┘      hint      └ camera / CV input ┘
+
+``Tab`` cycles full -> minimal -> off.
+"""
 
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 
 import numpy as np
 import pygame
 
+from drone_sim.app.ui import T, Ui
 from drone_sim.fc.controller import FlightMode, Sticks
 from drone_sim.input.keyboard import HELP_LINES
 from drone_sim.physics.battery import CELL_EMPTY_V
 from drone_sim.vehicle import Vehicle
 
-WHITE = (240, 240, 240)
-DIM = (170, 175, 185)
-GREEN = (90, 220, 120)
-YELLOW = (250, 210, 80)
-RED = (240, 80, 70)
-CYAN = (90, 200, 240)
-PANEL = (12, 14, 20, 170)
+HUD_MODES = ("full", "minimal", "off")
+MODE_COLORS = {
+    FlightMode.ANGLE: T.yellow,
+    FlightMode.ALT_HOLD: T.accent,
+    FlightMode.GUIDED: T.violet,
+}
+MISSION_STEPS = ("TAKEOFF", "GOTO", "SEARCH", "ALIGN", "FINAL", "LANDED")
+M = 14  # outer margin
+COL = 292  # side column width
+PAD = 14  # card padding
+INSET_W = COL - 16  # picture-in-picture image width (card = column width)
+DIVIDER = (52, 57, 68)
+INACTIVE = (70, 76, 88)
 
 
-def _font(size: int, bold: bool = False) -> pygame.font.Font:
-    try:
-        return pygame.font.SysFont("consolas,dejavusansmono,menlo,monospace", size, bold=bold)
-    except Exception:
-        return pygame.font.Font(None, size + 4)
+@dataclass
+class Inset:
+    """Picture-in-picture: a camera image with optional detection overlay (image pixels)."""
+
+    image: np.ndarray
+    title: str
+    note: str = ""
+    polygon: list | None = None
+    point: tuple | None = None
+    crosshair: bool = False
+
+
+@dataclass
+class HudFrame:
+    vehicle: Vehicle
+    sticks: Sticks
+    view: str = "chase"
+    input_name: str = ""
+    flight_time: float = 0.0
+    fps: float = 60.0
+    rtf: float = 1.0  # simulated seconds per wall-clock second
+    paused: bool = False
+    show_help: bool = False
+    hint: bool = False
+    mode: str = "full"
+    mission: object | None = None
+    inset: Inset | None = None
+
+
+def wind_text(air: np.ndarray) -> str:
+    """Wind speed and where it comes FROM, compass-style (0 = +x, clockwise)."""
+    speed = float(np.hypot(air[0], air[1]))
+    if speed < 0.2:
+        return "calm"
+    from_deg = (-math.degrees(math.atan2(-air[1], -air[0]))) % 360
+    return f"{speed:.1f} m/s · from {from_deg:03.0f}°"
+
+
+def wind_screen_angle(air: np.ndarray, yaw: float) -> float:
+    """Direction the air moves, on screen, with screen-up = the drone's nose (radians,
+    0 = right, positive = clockwise, i.e. pygame's y-down convention)."""
+    fwd = math.cos(yaw) * air[0] + math.sin(yaw) * air[1]
+    left = -math.sin(yaw) * air[0] + math.cos(yaw) * air[1]
+    return math.atan2(-fwd, -left)
 
 
 class Hud:
     def __init__(self) -> None:
-        self.f_small = _font(14)
-        self.f = _font(16)
-        self.f_big = _font(22, bold=True)
-        self.f_huge = _font(40, bold=True)
+        self.ui = Ui()
 
-    # ---- primitives --------------------------------------------------------------------
-    def _panel(self, surf: pygame.Surface, rect: pygame.Rect) -> None:
-        overlay = pygame.Surface(rect.size, pygame.SRCALPHA)
-        overlay.fill(PANEL)
-        surf.blit(overlay, rect.topleft)
+    def inset_size(self, w: int, h: int, aspect: float) -> tuple[int, int]:
+        """Size of the picture-in-picture image for a window ``w`` x ``h`` (aspect = w/h)."""
+        self.ui.set_size(w, h)
+        iw = self.ui.px(INSET_W)
+        return iw, max(1, round(iw / aspect))
 
-    def _text(self, surf, text, pos, color=WHITE, font=None, anchor="topleft"):
-        img = (font or self.f).render(text, True, color)
-        rect = img.get_rect(**{anchor: pos})
-        surf.blit(img, rect)
-        return rect
+    # ---- entry point ------------------------------------------------------------------
+    def draw(self, surf: pygame.Surface, f: HudFrame) -> None:
+        w, h = surf.get_size()
+        ui = self.ui
+        ui.set_size(w, h)
+        v = f.vehicle
+        if f.mode != "off":
+            y = self._status(surf, f)
+            if f.mode == "full":
+                self._flight(surf, f, y + ui.px(10))
+                self._attitude(surf, (w // 2, ui.px(M + 46)), ui.px(44), v.state.euler)
+                ry = self._battery(surf, f)
+                if f.mission is not None:
+                    self._mission(surf, f.mission, ry + ui.px(10))
+                self._controls(surf, f)
+            else:
+                self._compact(surf, f, y + ui.px(10))
+            if f.inset is not None:
+                self._inset(surf, f.inset)
+            self._messages(surf, f)
+        self._overlays(surf, f)
 
-    def _bar(self, surf, rect: pygame.Rect, frac: float, color, vertical=False):
-        pygame.draw.rect(surf, (50, 54, 62), rect, border_radius=3)
-        frac = max(0.0, min(1.0, frac))
-        if vertical:
-            h = int(rect.height * frac)
-            fill = pygame.Rect(rect.x, rect.bottom - h, rect.width, h)
-        else:
-            fill = pygame.Rect(rect.x, rect.y, int(rect.width * frac), rect.height)
-        if fill.width > 0 and fill.height > 0:
-            pygame.draw.rect(surf, color, fill, border_radius=3)
+    # ---- left column --------------------------------------------------------------------
+    def _status(self, surf, f: HudFrame) -> int:
+        ui, v = self.ui, f.vehicle
+        fc = v.fc
+        rect = pygame.Rect(ui.px(M), ui.px(M), ui.px(COL), ui.px(84))
+        ui.card(surf, rect)
+        x, y = rect.x + ui.px(PAD), rect.y + ui.px(11)
+        right = rect.right - ui.px(PAD)
+        t = f.flight_time
+        timer = ui.text(
+            surf,
+            f"{int(t // 60):02d}:{int(t % 60):02d}",
+            (right, y + ui.px(1)),
+            13,
+            T.text2,
+            "mono",
+            500,
+            "topright",
+        )
+        name_w = timer.left - x - ui.px(10)
+        ui.text(
+            surf, self._fit(f.vehicle.cfg.name, 16.5, name_w, 600), (x, y), 16.5, T.text, "ui", 600
+        )
+        sub = ui.text(
+            surf,
+            f"{f.view} · {f.fps:.0f} fps",
+            (right, y + ui.px(21)),
+            10.5,
+            T.text3,
+            anchor="topright",
+        )
+        if f.input_name:
+            name = self._fit(f.input_name, 10.5, sub.left - x - ui.px(10))
+            ui.text(surf, name, (x, y + ui.px(21)), 10.5, T.text3)
 
-    def _stick_box(self, surf, center, size, x, y, label):
-        rect = pygame.Rect(0, 0, size, size)
-        rect.center = center
-        pygame.draw.rect(surf, (40, 44, 52), rect, border_radius=6)
-        pygame.draw.rect(surf, (90, 95, 105), rect, 1, border_radius=6)
-        pygame.draw.line(surf, (70, 74, 82), (rect.centerx, rect.top), (rect.centerx, rect.bottom))
-        pygame.draw.line(surf, (70, 74, 82), (rect.left, rect.centery), (rect.right, rect.centery))
-        px = rect.centerx + int(x * (size / 2 - 6))
-        py = rect.centery - int(y * (size / 2 - 6))
-        pygame.draw.circle(surf, CYAN, (px, py), 6)
-        self._text(surf, label, (rect.centerx, rect.bottom + 3), DIM, self.f_small, "midtop")
+        cy = rect.y + ui.px(48)
+        r = ui.chip(surf, fc.mode.value.replace("_", " "), (x, cy), MODE_COLORS[fc.mode])
+        status, color = self._status_text(v)
+        r = ui.chip(surf, status, (r.right + ui.px(6), cy), color)
+        if f.rtf < 0.95 and not f.paused:
+            ui.chip(surf, f"sim ×{f.rtf:.2f}", (r.right + ui.px(6), cy), T.orange)
+        return rect.bottom
 
-    # ---- widgets -----------------------------------------------------------------------
-    def _status(self, v: Vehicle) -> tuple[str, tuple]:
+    @staticmethod
+    def _status_text(v: Vehicle) -> tuple[str, tuple]:
         st, fc = v.state, v.fc
         if st.crashed:
-            return "CRASHED", RED
+            return "CRASHED", T.red
         if not fc.armed:
-            return "DISARMED", DIM
+            return "DISARMED", T.text2
         if fc.auto == "takeoff":
-            return "TAKING OFF", YELLOW
+            return "TAKING OFF", T.yellow
         if fc.auto == "land":
-            return "LANDING", YELLOW
+            return "LANDING", T.yellow
         if fc.landed:
-            return "ARMED (on ground)", GREEN
-        return "FLYING", GREEN
+            return "ON GROUND", T.green
+        return "FLYING", T.green
 
-    def _attitude(self, surf, center, radius, roll, pitch):
-        cx, cy = center
-        pygame.draw.circle(surf, (35, 60, 95), center, radius)
-        # Horizon line: rotate with -roll, shift with pitch (nose down => horizon moves up).
-        off = max(-radius, min(radius, pitch / math.radians(45) * radius))
+    def _flight(self, surf, f: HudFrame, top: int) -> None:
+        ui, v = self.ui, f.vehicle
+        st, fc = v.state, v.fc
+        holding = fc.mode is FlightMode.ALT_HOLD and fc.armed and not fc.landed
+        rows = 3 if holding else 2
+        rect = pygame.Rect(ui.px(M), top, ui.px(COL), ui.px(2 * 54 + 26 + rows * 25))
+        ui.card(surf, rect)
+        x0, y0 = rect.x + ui.px(PAD), rect.y + ui.px(12)
+        right = rect.right - ui.px(PAD)
+        col = (right - x0) // 2
+        tiles = [
+            ("Altitude", f"{st.altitude:.2f}", "m"),
+            ("Climb", f"{st.velocity[2]:+.2f}", "m/s"),
+            ("Speed", f"{st.ground_speed:.2f}", "m/s"),
+            ("Heading", f"{st.heading_deg:03.0f}", "°"),
+        ]
+        for i, (label, num, unit) in enumerate(tiles):
+            tx = x0 + (i % 2) * col
+            ty = y0 + (i // 2) * ui.px(54)
+            ui.label(surf, label, (tx, ty))
+            ui.value(surf, num, unit, (tx, ty + ui.px(15)), 21)
+
+        y = y0 + 2 * ui.px(54) + ui.px(2)
+        pygame.draw.line(surf, DIVIDER, (x0, y), (right, y))
+        y += ui.px(9)
+        roll, pitch = math.degrees(st.euler[0]), -math.degrees(st.euler[1])
+        self._row(surf, "Attitude", f"R {roll:+5.1f}°  P {pitch:+5.1f}°", x0, right, y)
+        y += ui.px(25)
+        wt = wind_text(st.wind)
+        r = self._row(surf, "Wind", wt, x0, right, y)
+        if wt != "calm":
+            ang = wind_screen_angle(st.wind, float(st.euler[2]))
+            ui.arrow(surf, (r.left - ui.px(14), r.centery), ui.px(14), ang, T.accent)
+        if holding:
+            y += ui.px(25)
+            hold = fc.z_target - v.sim.airframe.rest_height
+            self._row(surf, "Holding", f"{hold:.2f} m", x0, right, y)
+
+    def _row(self, surf, label, value, x0, right, y) -> pygame.Rect:
+        ui = self.ui
+        ui.text(surf, label, (x0, y), 12.5, T.text2)
+        return ui.text(surf, value, (right, y), 12.5, T.text, "mono", 500, "topright")
+
+    def _compact(self, surf, f: HudFrame, top: int) -> None:
+        ui, st = self.ui, f.vehicle.state
+        rect = pygame.Rect(ui.px(M), top, ui.px(COL), ui.px(50))
+        ui.card(surf, rect)
+        x, y = rect.x + ui.px(PAD), rect.y + ui.px(13)
+        col = (rect.width - 2 * ui.px(PAD)) // 3
+        ui.value(surf, f"{st.altitude:.1f}", "m", (x, y), 18)
+        ui.value(surf, f"{st.ground_speed:.1f}", "m/s", (x + col, y), 18)
+        ui.value(
+            surf,
+            f"{st.battery_soc * 100:.0f}",
+            "%",
+            (x + 2 * col, y),
+            18,
+            self._battery_color(f.vehicle),
+        )
+
+    # ---- attitude indicator --------------------------------------------------------------
+    def _attitude(self, surf, center, radius: int, euler) -> None:
+        """Artificial horizon, drawn 3x supersampled for smooth edges."""
+        roll, pitch = float(euler[0]), float(euler[1])
+        ss = 3
+        R = radius * ss
+        size = 2 * R + 6 * ss
+        c = size / 2
+        big = pygame.Surface((size, size), pygame.SRCALPHA)
+        big.fill((*T.sky, 255))
+        # FLU: +pitch = nose down -> the horizon moves up. +roll = right side down -> the
+        # horizon tilts the other way (counter-clockwise on screen).
+        off = max(-R, min(R, pitch / math.radians(40) * R))
         ang = -roll
-        dx, dy = math.cos(ang) * radius, math.sin(ang) * radius
-        ox, oy = -math.sin(ang) * off, math.cos(ang) * off
-        p1 = (cx - dx + ox, cy - dy - oy)
-        p2 = (cx + dx + ox, cy + dy - oy)
-        ground = pygame.Surface((radius * 2, radius * 2), pygame.SRCALPHA)
-        poly_offset = (cx - radius, cy - radius)
-        far = 3 * radius
-        nx, ny = math.sin(ang), -math.cos(ang)  # normal pointing to the sky side
+        ux, uy = math.cos(ang), math.sin(ang)  # along the horizon line
+        nx, ny = uy, -ux  # normal pointing to the sky (screen y is down)
+        hx, hy = c - nx * off, c - ny * off  # horizon centre (pitched up by `off`)
+        far = size * 3
         pts = [
-            p1,
-            p2,
-            (p2[0] - nx * far, p2[1] - ny * far),
-            (p1[0] - nx * far, p1[1] - ny * far),
+            (hx - ux * far, hy - uy * far),
+            (hx + ux * far, hy + uy * far),
+            (hx + ux * far - nx * far, hy + uy * far - ny * far),
+            (hx - ux * far - nx * far, hy - uy * far - ny * far),
         ]
-        pygame.draw.polygon(
-            ground, (120, 85, 50, 255), [(x - poly_offset[0], y - poly_offset[1]) for x, y in pts]
+        pygame.draw.polygon(big, (*T.ground, 255), pts)
+        pygame.draw.line(big, (240, 240, 240), pts[0], pts[1], 2 * ss)
+        for deg in (-20, -10, 10, 20):  # pitch ladder
+            o = deg / 40 * R
+            lx, ly = hx + nx * o, hy + ny * o
+            hw = R * (0.2 if abs(deg) == 10 else 0.32)
+            pygame.draw.line(
+                big, (225, 228, 235), (lx - ux * hw, ly - uy * hw), (lx + ux * hw, ly + uy * hw), ss
+            )
+        mask = pygame.Surface((size, size), pygame.SRCALPHA)
+        pygame.draw.circle(mask, (255, 255, 255, 255), (c, c), R)
+        big.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MIN)
+        pygame.draw.circle(big, (18, 21, 28, 255), (c, c), R + 2 * ss, 3 * ss)
+        pygame.draw.line(big, T.yellow, (c - R * 0.55, c), (c - R * 0.18, c), 3 * ss)
+        pygame.draw.line(big, T.yellow, (c + R * 0.18, c), (c + R * 0.55, c), 3 * ss)
+        pygame.draw.circle(big, T.yellow, (c, c), 3 * ss)
+        small = pygame.transform.smoothscale(big, (size // ss, size // ss))
+        surf.blit(small, small.get_rect(center=center))
+
+    # ---- right column -------------------------------------------------------------------
+    @staticmethod
+    def _battery_color(v: Vehicle):
+        cell = v.state.battery_voltage / v.cfg.battery.cells
+        return T.green if cell > 3.7 else (T.yellow if cell > CELL_EMPTY_V else T.red)
+
+    def _battery(self, surf, f: HudFrame) -> int:
+        ui, v = self.ui, f.vehicle
+        st, cfg = v.state, v.cfg
+        w = surf.get_width()
+        rect = pygame.Rect(w - ui.px(M + COL), ui.px(M), ui.px(COL), ui.px(130))
+        ui.card(surf, rect)
+        x, right = rect.x + ui.px(PAD), rect.right - ui.px(PAD)
+        y = rect.y + ui.px(12)
+        ui.label(surf, "Battery", (x, y))
+        ui.text(
+            surf,
+            f"{cfg.battery.cells}S · {cfg.battery.capacity_mah:.0f} mAh",
+            (right, y),
+            11,
+            T.text3,
+            anchor="topright",
         )
-        mask = pygame.Surface((radius * 2, radius * 2), pygame.SRCALPHA)
-        pygame.draw.circle(mask, (255, 255, 255, 255), (radius, radius), radius)
-        ground.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MIN)
-        surf.blit(ground, poly_offset)
-        pygame.draw.line(surf, WHITE, p1, p2, 2)
-        pygame.draw.line(surf, YELLOW, (cx - radius * 0.45, cy), (cx - radius * 0.12, cy), 3)
-        pygame.draw.line(surf, YELLOW, (cx + radius * 0.12, cy), (cx + radius * 0.45, cy), 3)
-        pygame.draw.circle(surf, YELLOW, center, 3)
-        pygame.draw.circle(surf, (200, 200, 210), center, radius, 2)
-
-    # ---- main entry --------------------------------------------------------------------
-    def draw(
-        self,
-        surf: pygame.Surface,
-        v: Vehicle,
-        sticks: Sticks,
-        *,
-        view: str,
-        input_name: str,
-        flight_time: float,
-        fps: float,
-        show_help: bool,
-        paused: bool,
-        hint: bool,
-    ) -> None:
-        w, h = surf.get_size()
-        st, fc, cfg = v.state, v.fc, v.cfg
-
-        # Top-left: identity, mode, status.
-        self._panel(surf, pygame.Rect(10, 10, 330, 96))
-        self._text(surf, cfg.name, (20, 16), WHITE, self.f_big)
-        mode_color = CYAN if fc.mode is FlightMode.ALT_HOLD else YELLOW
-        self._text(surf, f"MODE  {fc.mode.value}", (20, 46), mode_color)
-        status, color = self._status(v)
-        self._text(surf, status, (20, 68), color, self.f_big)
-        self._text(surf, f"view: {view}", (330, 16), DIM, self.f_small, "topright")
-        self._text(surf, f"{fps:4.0f} fps", (330, 32), DIM, self.f_small, "topright")
-
-        # Left: flight data.
-        y0 = 116
-        self._panel(surf, pygame.Rect(10, y0, 330, 193))
-        rows = [
-            ("ALT", f"{st.altitude:6.2f} m"),
-            ("V/S", f"{st.velocity[2]:+6.2f} m/s"),
-            ("SPEED", f"{st.ground_speed:6.2f} m/s  ({st.ground_speed * 3.6:4.0f} km/h)"),
-            ("HDG", f"{st.heading_deg:6.0f} deg"),
-            (
-                "ATT",
-                f"roll {math.degrees(st.euler[0]):+5.1f}  pitch {-math.degrees(st.euler[1]):+5.1f}",
-            ),
-        ]
-        rows.append(("WIND", _wind_text(st.wind)))
-        if fc.mode is FlightMode.ALT_HOLD and fc.armed and not fc.landed:
-            rows.append(("HOLD", f"{fc.z_target - v.sim.airframe.rest_height:6.2f} m"))
-        for i, (k, val) in enumerate(rows):
-            self._text(surf, k, (20, y0 + 10 + i * 25), DIM)
-            self._text(surf, val, (90, y0 + 10 + i * 25))
-
-        # Right: battery and power.
-        bx = w - 290
-        self._panel(surf, pygame.Rect(bx, 10, 280, 170))
+        color = self._battery_color(v)
         cell = st.battery_voltage / cfg.battery.cells
-        bcolor = GREEN if cell > 3.7 else (YELLOW if cell > CELL_EMPTY_V else RED)
-        self._text(
+        vr = ui.value(surf, f"{st.battery_voltage:.2f}", "V", (x, y + ui.px(16)), 23, color)
+        ui.text(
             surf,
-            f"BATTERY {cfg.battery.cells}S {cfg.battery.capacity_mah:.0f}mAh",
-            (bx + 10, 16),
-            DIM,
+            f"{cell:.2f} V/cell",
+            (right, vr.bottom - ui.px(3)),
+            12,
+            T.text2,
+            "mono",
+            500,
+            "bottomright",
         )
-        self._text(
-            surf,
-            f"{st.battery_voltage:5.2f} V   {cell:4.2f} V/cell",
-            (bx + 10, 40),
-            bcolor,
-            self.f_big,
+        by = vr.bottom + ui.px(9)
+        ui.bar(surf, pygame.Rect(x, by, right - x, ui.px(6)), st.battery_soc, color)
+        y = by + ui.px(13)
+        ui.text(surf, f"{st.battery_soc * 100:.0f} %", (x, y), 12.5, T.text, "mono")
+        ui.text(
+            surf, f"used {st.battery_used_mah:.0f} mAh", (right, y), 12, T.text2, anchor="topright"
         )
-        self._bar(surf, pygame.Rect(bx + 10, 72, 260, 12), st.battery_soc, bcolor)
-        self._text(
-            surf,
-            f"{st.battery_soc * 100:3.0f} %   used {st.battery_used_mah:5.0f} mAh",
-            (bx + 10, 90),
+        y += ui.px(21)
+        ui.text(
+            surf, f"{st.battery_current:.1f} A · {st.power_w:.0f} W", (x, y), 12.5, T.text, "mono"
         )
-        self._text(surf, f"{st.battery_current:5.1f} A   {st.power_w:6.0f} W", (bx + 10, 112))
-        remaining_ah = st.battery_soc * cfg.battery.capacity_ah - 0.2 * cfg.battery.capacity_ah
-        if st.battery_current > 0.5 and fc.armed:
+        # Same reserve as the calculator: plan to land with 20 % left.
+        remaining_ah = (st.battery_soc - 0.2) * cfg.battery.capacity_ah
+        if st.battery_current > 0.5 and v.fc.armed:
             mins = max(remaining_ah, 0) / st.battery_current * 60
-            self._text(surf, f"~{mins:4.1f} min left at this draw", (bx + 10, 134), DIM)
-        self._text(
-            surf,
-            f"flight time {int(flight_time // 60):02d}:{int(flight_time % 60):02d}",
-            (bx + 10, 154),
-            DIM,
-        )
+            ui.text(surf, f"≈ {mins:.1f} min left", (right, y), 12, T.text2, anchor="topright")
+        return rect.bottom
 
-        # Attitude indicator, top centre.
-        self._attitude(surf, (w // 2, 70), 52, st.euler[0], st.euler[1])
-
-        # Bottom: sticks + throttle + motors.
-        by = h - 150
-        self._panel(surf, pygame.Rect(10, by, 470, 140))
-        self._stick_box(
-            surf, (75, by + 60), 96, sticks.yaw, sticks.throttle * 2 - 1, "yaw / throttle"
-        )
-        self._stick_box(surf, (190, by + 60), 96, sticks.roll, sticks.pitch, "roll / pitch")
-        coll = fc.telemetry.get("collective", 0.0) if fc.armed else 0.0
-        self._text(surf, "THRUST", (248, by + 8), DIM, self.f_small)
-        self._bar(surf, pygame.Rect(262, by + 26, 16, 90), coll, YELLOW, vertical=True)
-        self._text(surf, "MOTORS", (300, by + 8), DIM, self.f_small)
-        for i, u in enumerate(st.throttle):
-            self._bar(surf, pygame.Rect(304 + i * 26, by + 26, 16, 90), u, CYAN, vertical=True)
-            self._text(surf, str(i + 1), (312 + i * 26, by + 120), DIM, self.f_small, "midtop")
-        self._text(surf, input_name, (470, by + 120), DIM, self.f_small, "topright")
-
-        # Messages.
-        recent = [m for t, m in fc.messages if st.time - t < 3.0][-3:]
-        for i, msg in enumerate(recent):
-            self._text(surf, msg, (w // 2, 140 + i * 24), WHITE, self.f, "midtop")
-
-        if st.crashed:
-            self._text(surf, "CRASHED", (w // 2, h // 2 - 30), RED, self.f_huge, "center")
-            self._text(
-                surf,
-                f"{st.crash_reason} - press R to reset",
-                (w // 2, h // 2 + 12),
-                WHITE,
-                self.f_big,
-                "center",
-            )
-        elif not fc.armed and hint:
-            self._text(
-                surf,
-                "Press T to take off, or Enter to arm and fly manually  (H = help)",
-                (w // 2, h - 180),
-                WHITE,
-                self.f_big,
-                "center",
-            )
-        if paused:
-            self._text(surf, "PAUSED", (w // 2, h // 2), YELLOW, self.f_huge, "center")
-        if show_help:
-            self._help(surf)
-
-    # ---- autonomous mission ------------------------------------------------------------
-    def draw_mission(self, surf: pygame.Surface, m) -> None:
-        """Companion-computer panel: what the CV pipeline costs and how the landing goes."""
+    def _mission(self, surf, m, top: int) -> None:
         from drone_sim.missions.precision_landing import Phase
 
-        w, _ = surf.get_size()
+        ui = self.ui
         vis, st, v = m.vision, m.vision.stats, m.v
         now = v.state.time
-        bx, y = w - 290, 190
-        self._panel(surf, pygame.Rect(bx, y, 280, 256))
+        w = surf.get_width()
+        rect = pygame.Rect(w - ui.px(M + COL), top, ui.px(COL), ui.px(296))
+        ui.card(surf, rect)
+        x, right = rect.x + ui.px(PAD), rect.right - ui.px(PAD)
+        y = rect.y + ui.px(12)
+        ui.label(surf, "Precision landing", (x, y))
         color = {
-            Phase.LANDED: GREEN,
-            Phase.CRASHED: RED,
-            Phase.ABORT: RED,
-            Phase.LOST: YELLOW,
-            Phase.CANCELLED: DIM,
-        }.get(m.phase, CYAN)
-        self._text(surf, "PRECISION LANDING", (bx + 10, y + 6), DIM)
-        self._text(surf, m.phase.value, (bx + 10, y + 26), color, self.f_big)
-        if m.log:
-            self._text(surf, m.log[-1][1][:36], (bx + 10, y + 52), DIM, self.f_small)
+            Phase.LANDED: T.green,
+            Phase.CRASHED: T.red,
+            Phase.ABORT: T.red,
+            Phase.OFF_PAD: T.orange,
+            Phase.LOST: T.yellow,
+            Phase.CANCELLED: T.text2,
+        }.get(m.phase, T.accent)
+        ui.chip(surf, m.phase.value, (right, y - ui.px(4)), color, "topright", 10.5)
 
-        comp = vis.compute.cfg
-        if vis.onboard:
-            lines = [("CV onboard:", WHITE), (comp.name[:32], DIM)]
-        else:
-            lines = [(f"CV on the ground, via {v.cfg.link.type}", WHITE), (comp.name[:32], DIM)]
-        if vis.onboard:
-            lines.append(
-                (f"load {v.compute_load * 100:3.0f} %   power {v.compute_power_w:4.1f} W", WHITE)
+        # step tracker
+        y += ui.px(30)
+        steps = MISSION_STEPS
+        cur = m.phase.value
+        idx = steps.index(cur) if cur in steps else (3 if cur == "LOST" else -1)
+        edge = ui.px(18)  # room for the first and last labels
+        span = (right - x - 2 * edge) / (len(steps) - 1)
+        for i in range(len(steps) - 1):
+            pygame.draw.line(
+                surf,
+                T.green if i < idx else INACTIVE,
+                (x + edge + i * span, y),
+                (x + edge + (i + 1) * span, y),
+                ui.px(2),
             )
+        for i, name in enumerate(steps):
+            cx = x + edge + i * span
+            if i < idx or (i == idx and cur == "LANDED"):
+                col = T.green
+            elif i == idx:
+                col = color
+            else:
+                col = INACTIVE
+            ui.aa_circle(surf, (cx, y), ui.px(5 if i == idx else 4), col)
+            ui.text(
+                surf,
+                name.title(),
+                (cx, y + ui.px(9)),
+                9.5,
+                T.text if i == idx else T.text3,
+                "ui",
+                500,
+                "midtop",
+            )
+        y += ui.px(30)
+        if m.log:
+            reason = m.log[-1][1].split(": ", 1)[-1]
+            ui.text(surf, self._fit(reason, 11.5, right - x), (x, y), 11.5, T.text2)
+        y += ui.px(26)
+
+        # compute
+        comp = vis.compute.cfg
+        title = "Onboard compute" if vis.onboard else f"Ground station · via {v.cfg.link.type}"
+        ui.label(surf, title, (x, y))
+        y += ui.px(16)
+        ui.text(surf, self._fit(comp.name, 12, right - x), (x, y), 12, T.text)
+        y += ui.px(21)
+        if vis.onboard:
+            load = v.compute_load
+            lc = T.green if load < 0.6 else (T.yellow if load < 0.9 else T.red)
+            txt = ui.text(
+                surf,
+                f"{load * 100:3.0f} % · {v.compute_power_w:.1f} W",
+                (right, y),
+                12,
+                T.text,
+                "mono",
+                500,
+                "topright",
+            )
+            ui.bar(surf, pygame.Rect(x, y + ui.px(5), txt.left - x - ui.px(12), ui.px(6)), load, lc)
         else:
             kbps = st.link_bytes * 8 / 1000 / max(now, 1e-3)
-            lines.append((f"video {kbps:5.0f} kbit/s  loss {v.cfg.link.loss * 100:.0f} %", WHITE))
+            ui.text(surf, f"video {kbps:.0f} kbit/s", (x, y), 12, T.text, "mono")
+            ui.text(
+                surf,
+                f"loss {v.cfg.link.loss * 100:.0f} %",
+                (right, y),
+                12,
+                T.text2,
+                "mono",
+                500,
+                "topright",
+            )
+        y += ui.px(28)
+
+        # vision pipeline
+        ui.label(surf, "Vision", (x, y))
+        y += ui.px(17)
         cam = vis.cam_cfg
-        lines += [
-            (f"camera {cam.resolution[0]}x{cam.resolution[1]} @ {vis.fps:.0f} fps", DIM),
-            (
-                f"latency {st.last_latency * 1000:4.0f} ms  results {st.result_fps(now):4.1f}/s",
-                WHITE,
-            ),
-            (f"frames {st.captured}  marker {st.detections}", DIM),
-            (f"skipped (busy) {st.dropped_busy}  lost (link) {st.lost_link}", DIM),
-            (f"motion blur {st.last_blur_px:4.1f} px", DIM),
+        kv = [
+            ("Latency", f"{st.last_latency * 1000:.0f} ms"),
+            ("Results", f"{st.result_fps(now):.1f}/s"),
+            ("Camera", f"{cam.resolution[0]}×{cam.resolution[1]}"),
+            ("Blur", f"{st.last_blur_px:.1f} px"),
+            ("Skipped", str(st.dropped_busy)),
+            ("Lost", str(st.lost_link)),
         ]
+        gap = ui.px(16)
+        half = (right - x - gap) // 2
+        for i, (k, val) in enumerate(kv):
+            cx = x + (i % 2) * (half + gap)
+            cy = y + (i // 2) * ui.px(20)
+            ui.text(surf, k, (cx, cy), 11.5, T.text2)
+            ui.text(surf, val, (cx + half, cy), 11.5, T.text, "mono", 500, "topright")
+        y += 3 * ui.px(20) + ui.px(6)
         off = m.target_offset()
         if off is not None and not m.done:
-            h_pad = m.height_above_pad()
-            lines.append((f"target  {off[0]:+5.2f} {off[1]:+5.2f} m  h {h_pad:4.1f} m", CYAN))
-        for i, (text, col) in enumerate(lines):
-            self._text(surf, text, (bx + 10, y + 72 + i * 20), col, self.f_small)
-
-        if m.phase is Phase.LANDED:
-            r = m.report()
-            col = GREEN if r.success else YELLOW
-            self._text(
+            ui.text(surf, "Target", (x, y), 11.5, T.text2)
+            ui.text(
                 surf,
-                f"landed {r.error_m * 100:.0f} cm from the marker",
-                (surf.get_width() // 2, surf.get_height() // 2 - 60),
-                col,
-                self.f_huge,
-                "center",
+                f"{off[0]:+.2f} {off[1]:+.2f} m · h {m.height_above_pad():.1f} m",
+                (right, y),
+                11.5,
+                T.accent,
+                "mono",
+                500,
+                "topright",
             )
 
-    def draw_cv_inset(self, surf: pygame.Surface, m) -> None:
-        """The frame exactly as the CV code received it, with the detection drawn on it."""
-        w, h = surf.get_size()
-        res = m.vision.last_result
-        img = res.frame.image
-        ih0, iw0 = img.shape[:2]
-        iw = max(220, w // 4)
-        ih = int(iw * ih0 / iw0)
-        frame = pygame.image.frombuffer(np.ascontiguousarray(img).tobytes(), (iw0, ih0), "RGB")
-        frame = pygame.transform.smoothscale(frame, (iw, ih))
-        x, y = w - iw - 12, h - ih - 12
-        surf.blit(frame, (x, y))
-        obs = res.observation
-        if obs is not None:
-            k = iw / iw0
-            pts = [(x + px * k, y + py * k) for px, py in obs.detection.corners]
-            pygame.draw.polygon(surf, GREEN, pts, 2)
-            cx = sum(p[0] for p in pts) / 4
-            cy = sum(p[1] for p in pts) / 4
-            pygame.draw.circle(surf, RED, (int(cx), int(cy)), 4)
-        pygame.draw.line(
-            surf, YELLOW, (x + iw // 2 - 8, y + ih // 2), (x + iw // 2 + 8, y + ih // 2)
-        )
-        pygame.draw.line(
-            surf, YELLOW, (x + iw // 2, y + ih // 2 - 8), (x + iw // 2, y + ih // 2 + 8)
-        )
-        pygame.draw.rect(surf, (220, 220, 230), (x - 1, y - 1, iw + 2, ih + 2), 1)
-        age = (m.v.state.time - res.frame.t_capture) * 1000
-        label = "CV input" + ("" if obs is not None else "  (no marker)")
-        self._text(surf, label, (x + 6, y + 4), WHITE, self.f_small)
-        self._text(surf, f"{age:3.0f} ms old", (x + iw - 6, y + 4), WHITE, self.f_small, "topright")
+    def _fit(self, text: str, size: float, width: int, weight: int = 500) -> str:
+        font = self.ui.font(size, "ui", weight)
+        if font.size(text)[0] <= width:
+            return text
+        while text and font.size(text + "…")[0] > width:
+            text = text[:-1]
+        return text + "…"
 
-    def _help(self, surf: pygame.Surface) -> None:
+    # ---- bottom -------------------------------------------------------------------------
+    def _controls(self, surf, f: HudFrame) -> None:
+        ui, v, sticks = self.ui, f.vehicle, f.sticks
+        h = surf.get_height()
+        box = ui.px(78)
+        rect = pygame.Rect(ui.px(M), h - ui.px(M + 122), ui.px(330), ui.px(122))
+        ui.card(surf, rect)
+        x, y = rect.x + ui.px(PAD), rect.y + ui.px(PAD)
+        self._stick(
+            surf, pygame.Rect(x, y, box, box), sticks.yaw, sticks.throttle * 2 - 1, "Yaw · throttle"
+        )
+        self._stick(
+            surf,
+            pygame.Rect(x + box + ui.px(14), y, box, box),
+            sticks.roll,
+            sticks.pitch,
+            "Roll · pitch",
+        )
+        bx = x + 2 * box + ui.px(34)
+        fc = v.fc
+        coll = fc.telemetry.get("collective", 0.0) if fc.armed else 0.0
+        bw = ui.px(9)
+        ui.bar(surf, pygame.Rect(bx, y, bw, box), coll, T.yellow, vertical=True)
+        ui.text(surf, "Thrust", (bx + bw // 2, y + box + ui.px(6)), 10, T.text3, anchor="midtop")
+        mx = bx + ui.px(28)
+        for i, u in enumerate(v.state.throttle):
+            cx = mx + i * ui.px(20)
+            ui.bar(surf, pygame.Rect(cx, y, bw, box), float(u), T.accent, vertical=True)
+            ui.text(
+                surf, str(i + 1), (cx + bw // 2, y + box + ui.px(6)), 10, T.text3, anchor="midtop"
+            )
+
+    def _stick(self, surf, rect: pygame.Rect, x: float, y: float, label: str) -> None:
+        ui = self.ui
+        ui.card(surf, rect, 10, T.well)
+        inset = ui.px(6)
+        pygame.draw.line(
+            surf, DIVIDER, (rect.centerx, rect.top + inset), (rect.centerx, rect.bottom - inset)
+        )
+        pygame.draw.line(
+            surf, DIVIDER, (rect.left + inset, rect.centery), (rect.right - inset, rect.centery)
+        )
+        r = ui.px(6)
+        px_ = rect.centerx + x * (rect.width / 2 - r - ui.px(3))
+        py_ = rect.centery - y * (rect.height / 2 - r - ui.px(3))
+        ui.aa_circle(surf, (px_, py_), r, T.accent)
+        ui.text(surf, label, (rect.centerx, rect.bottom + ui.px(6)), 10, T.text3, anchor="midtop")
+
+    def _inset(self, surf, inset: Inset) -> None:
+        ui = self.ui
         w, h = surf.get_size()
-        rect = pygame.Rect(0, 0, 520, 60 + 26 * len(HELP_LINES))
+        img = inset.image
+        ih0, iw0 = img.shape[:2]
+        iw = ui.px(INSET_W)
+        ih = max(1, round(iw * ih0 / iw0))
+        pad, cap = ui.px(8), ui.px(26)
+        rect = pygame.Rect(0, 0, iw + 2 * pad, ih + pad + cap)
+        rect.bottomright = (w - ui.px(M), h - ui.px(M))
+        ui.card(surf, rect)
+        ui.text(
+            surf, inset.title, (rect.x + pad + ui.px(2), rect.y + ui.px(7)), 11.5, T.text, "ui", 600
+        )
+        if inset.note:
+            ui.text(
+                surf,
+                inset.note,
+                (rect.right - pad - ui.px(2), rect.y + ui.px(8)),
+                11,
+                T.text2,
+                "mono",
+                500,
+                "topright",
+            )
+        frame = pygame.image.frombuffer(np.ascontiguousarray(img), (iw0, ih0), "RGB")
+        if (iw0, ih0) != (iw, ih):
+            frame = pygame.transform.smoothscale(frame, (iw, ih))
+        ox, oy = rect.x + pad, rect.y + cap
+        surf.blit(frame, (ox, oy))
+        k = iw / iw0
+        if inset.polygon is not None:
+            pts = [(ox + px_ * k, oy + py_ * k) for px_, py_ in inset.polygon]
+            pygame.draw.polygon(surf, T.green, pts, max(2, ui.px(2)))
+        if inset.point is not None:
+            ui.aa_circle(surf, (ox + inset.point[0] * k, oy + inset.point[1] * k), ui.px(4), T.red)
+        if inset.crosshair:
+            cx, cy, a = ox + iw // 2, oy + ih // 2, ui.px(7)
+            pygame.draw.line(surf, T.yellow, (cx - a, cy), (cx + a, cy))
+            pygame.draw.line(surf, T.yellow, (cx, cy - a), (cx, cy + a))
+
+    # ---- messages and overlays ---------------------------------------------------------
+    def _messages(self, surf, f: HudFrame) -> None:
+        ui, st, fc = self.ui, f.vehicle.state, f.vehicle.fc
+        w = surf.get_width()
+        recent = [(t, m) for t, m in fc.messages if st.time - t < 4.0][-3:]
+        y = ui.px(M + 104) if f.mode == "full" else ui.px(M)
+        for t, msg in recent:
+            age = st.time - t
+            alpha = 255 if age < 3.2 else max(0, int(255 * (4.0 - age) / 0.8))
+            img = ui.render(msg, 13, T.text, "ui", 500).copy()
+            img.set_alpha(alpha)
+            pr = pygame.Rect(0, 0, img.get_width() + ui.px(28), img.get_height() + ui.px(12))
+            pr.midtop = (w // 2, y)
+            ui.pill(surf, pr, (18, 21, 28, int(215 * alpha / 255)))
+            surf.blit(img, img.get_rect(center=pr.center))
+            y = pr.bottom + ui.px(6)
+
+    def _center_card(self, surf, title: str, sub: str, color, y_off: float = 0) -> None:
+        ui = self.ui
+        w, h = surf.get_size()
+        t = ui.render(title, 28, color, "ui", 600)
+        s = ui.render(sub, 14, T.text2, "ui", 500) if sub else None
+        cw = max(t.get_width(), s.get_width() if s else 0) + ui.px(56)
+        ch = t.get_height() + (s.get_height() + ui.px(8) if s else 0) + ui.px(36)
+        rect = pygame.Rect(0, 0, cw, ch)
+        rect.center = (w // 2, h // 2 + ui.px(y_off))
+        ui.card(surf, rect, 16, (14, 16, 22, 235))
+        surf.blit(t, t.get_rect(midtop=(rect.centerx, rect.y + ui.px(18))))
+        if s:
+            sy = rect.y + ui.px(18) + t.get_height() + ui.px(8)
+            surf.blit(s, s.get_rect(midtop=(rect.centerx, sy)))
+
+    def _overlays(self, surf, f: HudFrame) -> None:
+        ui, v = self.ui, f.vehicle
+        st, fc = v.state, v.fc
+        w, h = surf.get_size()
+        m = f.mission
+        if st.crashed:
+            self._center_card(surf, "Crashed", f"{st.crash_reason} · press R to reset", T.red)
+        elif m is not None and m.phase.value == "LANDED":
+            r = m.report()
+            col = T.green if r.success else T.yellow
+            self._center_card(
+                surf,
+                f"Landed {r.error_m * 100:.0f} cm from the marker",
+                f"{r.flight_time_s:.1f} s · {r.energy_mah:.0f} mAh · marker lost {r.losses}×",
+                col,
+                -120,
+            )
+        elif f.hint and not fc.armed and f.mode != "off" and not f.show_help:
+            txt = "T  take off      Enter  arm      G  auto-land on the marker      H  help"
+            img = ui.render(txt, 12.5, T.text, "ui", 500)
+            pr = pygame.Rect(0, 0, img.get_width() + ui.px(32), img.get_height() + ui.px(14))
+            pr.midbottom = (w // 2, h - ui.px(M + 146))
+            ui.pill(surf, pr, T.card)
+            surf.blit(img, img.get_rect(center=pr.center))
+        if f.paused:
+            self._center_card(surf, "Paused", "P to continue", T.yellow)
+        if f.show_help:
+            self._help(surf)
+
+    def _help(self, surf) -> None:
+        ui = self.ui
+        w, h = surf.get_size()
+        row = ui.px(27)
+        rect = pygame.Rect(0, 0, ui.px(580), ui.px(72) + row * len(HELP_LINES))
         rect.center = (w // 2, h // 2)
-        self._panel(surf, rect)
-        self._text(
-            surf, "CONTROLS (Mode 2)", (rect.centerx, rect.y + 14), WHITE, self.f_big, "midtop"
+        ui.card(surf, rect, 16, (14, 16, 22, 242))
+        ui.text(
+            surf,
+            "Controls · Mode 2",
+            (rect.centerx, rect.y + ui.px(18)),
+            17,
+            T.text,
+            "ui",
+            600,
+            "midtop",
         )
         for i, (key, desc) in enumerate(HELP_LINES):
-            y = rect.y + 50 + i * 26
-            self._text(surf, key, (rect.x + 30, y), YELLOW)
-            self._text(surf, desc, (rect.x + 150, y))
-
-
-def _wind_text(air: np.ndarray) -> str:
-    """Wind speed and where it comes FROM, compass-style (0 = +x, clockwise)."""
-    speed = float(np.hypot(air[0], air[1]))
-    if speed < 0.2:
-        return "  calm"
-    from_deg = (-math.degrees(math.atan2(-air[1], -air[0]))) % 360
-    return f"{speed:6.1f} m/s from {from_deg:3.0f} deg"
+            y = rect.y + ui.px(58) + i * row
+            ui.chip(surf, key, (rect.x + ui.px(28), y), T.accent, size=11)
+            ui.text(surf, desc, (rect.x + ui.px(176), y + ui.px(3)), 13, T.text)

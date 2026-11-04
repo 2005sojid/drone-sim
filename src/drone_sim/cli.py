@@ -39,6 +39,15 @@ def _describe(cfg) -> None:
         print(f"  ! {w}")
 
 
+def _quality_arg(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--quality",
+        choices=["auto", "low", "medium", "high"],
+        default="auto",
+        help="window graphics; never changes the simulation or what the CV camera sees",
+    )
+
+
 def cmd_fly(args: argparse.Namespace) -> int:
     from drone_sim.app.app import AppOptions, FlightApp
 
@@ -49,6 +58,7 @@ def cmd_fly(args: argparse.Namespace) -> int:
         rc_map=args.rc_map,
         mode=FlightMode.ANGLE if args.mode == "angle" else FlightMode.ALT_HOLD,
         size=args.size,
+        quality=args.quality,
         view=args.view,
         script=args.script,
         headless=args.headless,
@@ -88,6 +98,7 @@ def cmd_land(args: argparse.Namespace) -> int:
                 profile=args.profile,
                 input="keyboard",
                 size=args.size,
+                quality=args.quality,
                 view=args.view,
                 headless=args.headless,
                 record=args.record,
@@ -224,7 +235,10 @@ def build_parser() -> argparse.ArgumentParser:
     fly.add_argument("--rc-map", help="YAML file with the RC transmitter axis map")
     fly.add_argument("--mode", choices=["althold", "angle"], default="althold")
     fly.add_argument("--view", choices=["chase", "fpv", "pilot"], default="chase")
-    fly.add_argument("--size", type=_size, default=(1280, 720), help="window size, e.g. 1600x900")
+    fly.add_argument(
+        "--size", type=_size, help="window size, e.g. 1600x900 (default: 85 %% of screen)"
+    )
+    _quality_arg(fly)
     fly.add_argument("--script", help="fly a pre-recorded route instead of live input (demo)")
     fly.add_argument("--headless", action="store_true", help="no window, as fast as possible")
     fly.add_argument("--duration", type=float, help="stop after N simulated seconds")
@@ -246,7 +260,8 @@ def build_parser() -> argparse.ArgumentParser:
     land.add_argument("--headless", action="store_true", help="no window")
     land.add_argument("--max-time", type=float, default=150.0, help="give up after N seconds")
     land.add_argument("--view", choices=["chase", "fpv", "pilot"], default="chase")
-    land.add_argument("--size", type=_size, default=(1280, 720))
+    land.add_argument("--size", type=_size, help="window size (default: 85 %% of the screen)")
+    _quality_arg(land)
     land.add_argument("--record", help="save a GIF of the (single) run")
     land.add_argument("--record-fps", type=int, default=15)
     land.add_argument("--record-scale", type=float, default=0.5)

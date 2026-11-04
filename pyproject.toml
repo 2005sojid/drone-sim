@@ -28,6 +28,9 @@ drone-sim = "drone_sim.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+drone_sim = ["app/fonts/*.ttf", "app/fonts/*.txt"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
