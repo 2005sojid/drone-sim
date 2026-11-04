@@ -78,6 +78,7 @@ class VisionPipeline:
         self.last_result: VisionResult | None = None
         self._next_capture = 0.0
         self._last_arrival = 0.0
+        self._sender_blocked_until = 0.0
         self._pending: list = []
         self._tie = itertools.count()
 
@@ -112,14 +113,21 @@ class VisionPipeline:
         st.captured += 1
         ready = now + self.cam_cfg.pipeline_latency_ms / 1000
         if self.link is not None:
+            if now < self._sender_blocked_until:
+                # The sender is stuck in send() behind a stalled frame (TCP retries): this
+                # frame is never sent. When it gets free it sends the camera's newest one.
+                st.lost_link += 1
+                return
             delay = self.link.video_delay()
             if delay is None:
                 st.lost_link += 1
                 return
             # The stream delivers frames in order (MJPEG over TCP, or RTP's jitter buffer):
-            # a frame cannot overtake the one before it, and queues behind a stall.
+            # a frame cannot overtake the one before it.
             ready = max(ready + delay, self._last_arrival)
             self._last_arrival = ready
+            if self.link.last_stall_s > 0:
+                self._sender_blocked_until = ready
         if self.onboard and not self.compute.free(ready):
             # The CV loop takes the newest camera frame when it is free: while it is still
             # on an older frame, this one is skipped.
@@ -131,8 +139,12 @@ class VisionPipeline:
         if self.link is not None:
             frame.image, nbytes = self.link.compress(frame.image)
             st.link_bytes += nbytes
-        # A ground station reads the stream from a socket buffer: frames queue, none skipped.
+        # A ground station reads the stream from a socket buffer, so frames queue, but only
+        # a couple: a reader that falls further behind takes the newest frame instead.
         start = max(ready, self.compute.busy_until)
+        if not self.onboard and start - ready > 2.0 / self.fps:
+            st.dropped_busy += 1
+            return
         done = self.compute.start(start, self.compute.latency(self.WORKLOAD, frame.pixels))
         obs = self.detector.observe(frame)
         st.processed += 1

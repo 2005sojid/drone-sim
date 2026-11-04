@@ -88,6 +88,24 @@ def test_adaptive_quality_steps_down_only_when_slow():
     assert AdaptiveQuality("high", enabled=False).update(1.0) is None
 
 
+def test_adaptive_quality_ignores_a_single_hitch():
+    """A window drag or a resize stalls one frame for a second or more: that must not
+    lower the quality for the rest of the session (it only ever steps down)."""
+    q = AdaptiveQuality("high", enabled=True)
+    for _ in range(600):
+        q.update(1 / 60)
+    q.update(1.5)
+    q.update(3.0)
+    for _ in range(1200):
+        assert q.update(1 / 60) is None
+    assert q.name == "high"
+    q.hold()  # renderers re-created: the next seconds do not count
+    assert all(q.update(0.2) is None for _ in range(15))
+    # A GPU that is slow on *every* frame (even 4 fps) still steps down.
+    q = AdaptiveQuality("medium", enabled=True)
+    assert "low" in [q.update(0.25) for _ in range(60)]
+
+
 def test_presets_get_cheaper_down_the_list():
     lo, mid, hi = PRESETS["low"], PRESETS["medium"], PRESETS["high"]
     assert lo.samples <= mid.samples <= hi.samples

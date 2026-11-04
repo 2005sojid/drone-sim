@@ -88,6 +88,7 @@ def wind_screen_angle(air: np.ndarray, yaw: float) -> float:
 class Hud:
     def __init__(self) -> None:
         self.ui = Ui()
+        self._inset_cache: tuple = (None, None, None)  # (source array, size, surface)
 
     def inset_size(self, w: int, h: int, aspect: float) -> tuple[int, int]:
         """Size of the picture-in-picture image for a window ``w`` x ``h`` (aspect = w/h)."""
@@ -103,17 +104,18 @@ class Hud:
         v = f.vehicle
         if f.mode != "off":
             y = self._status(surf, f)
+            free_top = ui.px(M)  # where the right column has room for the inset
             if f.mode == "full":
                 self._flight(surf, f, y + ui.px(10))
                 self._attitude(surf, (w // 2, ui.px(M + 46)), ui.px(44), v.state.euler)
-                ry = self._battery(surf, f)
+                free_top = self._battery(surf, f)
                 if f.mission is not None:
-                    self._mission(surf, f.mission, ry + ui.px(10))
+                    free_top = self._mission(surf, f.mission, free_top + ui.px(10))
                 self._controls(surf, f)
             else:
                 self._compact(surf, f, y + ui.px(10))
             if f.inset is not None:
-                self._inset(surf, f.inset)
+                self._inset(surf, f.inset, free_top + ui.px(10))
             self._messages(surf, f)
         self._overlays(surf, f)
 
@@ -332,7 +334,7 @@ class Hud:
             ui.text(surf, f"≈ {mins:.1f} min left", (right, y), 12, T.text2, anchor="topright")
         return rect.bottom
 
-    def _mission(self, surf, m, top: int) -> None:
+    def _mission(self, surf, m, top: int) -> int:
         from drone_sim.missions.precision_landing import Phase
 
         ui = self.ui
@@ -463,6 +465,7 @@ class Hud:
                 500,
                 "topright",
             )
+        return rect.bottom
 
     def _fit(self, text: str, size: float, width: int, weight: int = 500) -> str:
         font = self.ui.font(size, "ui", weight)
@@ -520,14 +523,21 @@ class Hud:
         ui.aa_circle(surf, (px_, py_), r, T.accent)
         ui.text(surf, label, (rect.centerx, rect.bottom + ui.px(6)), 10, T.text3, anchor="midtop")
 
-    def _inset(self, surf, inset: Inset) -> None:
+    def _inset(self, surf, inset: Inset, top: int) -> None:
+        """Bottom-right picture-in-picture, shrunk to the room left below ``top`` (in a
+        short window the mission card leaves less); skipped if not even a small one fits."""
         ui = self.ui
         w, h = surf.get_size()
         img = inset.image
         ih0, iw0 = img.shape[:2]
+        pad, cap = ui.px(8), ui.px(26)
         iw = ui.px(INSET_W)
         ih = max(1, round(iw * ih0 / iw0))
-        pad, cap = ui.px(8), ui.px(26)
+        room = h - ui.px(M) - top - pad - cap
+        if room < ih:
+            if room < ui.px(90):
+                return
+            ih, iw = room, max(1, round(room * iw0 / ih0))
         rect = pygame.Rect(0, 0, iw + 2 * pad, ih + pad + cap)
         rect.bottomright = (w - ui.px(M), h - ui.px(M))
         ui.card(surf, rect)
@@ -545,9 +555,14 @@ class Hud:
                 500,
                 "topright",
             )
-        frame = pygame.image.frombuffer(np.ascontiguousarray(img), (iw0, ih0), "RGB")
-        if (iw0, ih0) != (iw, ih):
-            frame = pygame.transform.smoothscale(frame, (iw, ih))
+        # The CV frame changes at 15-30 Hz, the HUD redraws at 60: scale each image once.
+        # Renderers return a new array per image, and holding it keeps the identity valid.
+        src, size, frame = self._inset_cache
+        if src is not img or size != (iw, ih):
+            frame = pygame.image.frombuffer(np.ascontiguousarray(img), (iw0, ih0), "RGB")
+            if (iw0, ih0) != (iw, ih):
+                frame = pygame.transform.smoothscale(frame, (iw, ih))
+            self._inset_cache = (img, (iw, ih), frame)
         ox, oy = rect.x + pad, rect.y + cap
         surf.blit(frame, (ox, oy))
         k = iw / iw0
@@ -574,7 +589,7 @@ class Hud:
             img.set_alpha(alpha)
             pr = pygame.Rect(0, 0, img.get_width() + ui.px(28), img.get_height() + ui.px(12))
             pr.midtop = (w // 2, y)
-            ui.pill(surf, pr, (18, 21, 28, int(215 * alpha / 255)))
+            ui.pill(surf, pr, (18, 21, 28, 215), alpha)
             surf.blit(img, img.get_rect(center=pr.center))
             y = pr.bottom + ui.px(6)
 

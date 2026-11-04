@@ -35,7 +35,7 @@ landing fails for reasons that are all in this chain:
 | Camera | Rendered at the profile's resolution and fps. **Motion blur** from the drone's angular and linear speed over the exposure time; **barrel distortion** (`distortion_k1`); **sensor noise**. Intrinsics from the field of view, as a calibration would report them. | [`sensors/camera.py`](../src/drone_sim/sensors/camera.py) |
 | Mount | Down camera under the frame. A main camera tilted to −90° (the ESP32 micro) also counts. When the drone tilts against the wind, the camera tilts with it. | [`physics/scene.py`](../src/drone_sim/physics/scene.py) |
 | Computer | Each profile lists **benchmarks** (ms per 640×480 frame) for its board. Latency scales with pixel count. While the computer is busy, new frames are **skipped**. The load sets the power draw, which drains the battery. | [`companion/hardware.py`](../src/drone_sim/companion/hardware.py) |
-| Link | With no onboard computer, video goes to the PC: **latency + jitter, JPEG** at the profile's quality, fps cap. **Losses come in bursts**, occasional **stalls** hold a frame up, and frames arrive **in order** (a stalled frame delays the ones behind it, as over TCP). Commands come back with their own latency and loss. | [`companion/hardware.py`](../src/drone_sim/companion/hardware.py) |
+| Link | With no onboard computer, video goes to the PC: **latency + jitter, JPEG** at the profile's quality, fps cap. **Losses come in bursts**, occasional **stalls** hold a frame up, and frames arrive **in order**. During a stall the sender is blocked, as over TCP: frames taken meanwhile are never sent, and the next one is fresh. Commands come back with their own latency and loss. | [`companion/hardware.py`](../src/drone_sim/companion/hardware.py) |
 | Detector | `cv2.aruco` + `solvePnP (IPPE_SQUARE)`, then camera → body → world using the **estimated** attitude at the moment of capture. | [`perception/aruco.py`](../src/drone_sim/perception/aruco.py) |
 | Flight controller | The FC flies on its **estimate** (GPS or optical flow, barometer or rangefinder, attitude errors), not on the truth. `GUIDED` mode takes velocity setpoints, as PX4 `OFFBOARD` / ArduPilot `GUIDED` do. | [`sensors/estimator.py`](../src/drone_sim/sensors/estimator.py), [`fc/controller.py`](../src/drone_sim/fc/controller.py) |
 | Wind | Mean wind with height shear and random gusts. It pushes on the body and the rotors through their airspeed. | [`physics/wind.py`](../src/drone_sim/physics/wind.py) |
@@ -117,11 +117,11 @@ real drones:
 | Profile | CV runs on | Wind | Landed within 25 cm | Median error | 90 % within | Mean time |
 |---|---|---:|---:|---:|---:|---:|
 | `esp32_mini` | PC over Wi-Fi (≈130–230 ms, stalls up to 1–2 s) | calm | 10/10 | 5 cm | 8 cm | 18 s |
-| `esp32_mini` | PC over Wi-Fi | 5 m/s | 8/10 | 18 cm | 27 cm | 31 s |
+| `esp32_mini` | PC over Wi-Fi | 5 m/s | 7/10 | 19 cm | 35 cm | 25 s |
 | `quad5_pi5_hailo` | onboard Pi 5 (43 ms, 23 % load, +1.3 W) | calm | 10/10 | 10 cm | 13 cm | 21 s |
-| `quad5_pi5_hailo` | onboard | 5 m/s | 7/10 | 20 cm | 31 cm | 29 s |
-| `quad450_jetson` | onboard Jetson (50 ms, 29 % load) | calm | 9/10 | 8 cm | 19 cm | 21 s |
-| `quad450_jetson` | onboard | 5 m/s | 5/10, 4 gave up | 16 cm | 27 cm | 53 s |
+| `quad5_pi5_hailo` | onboard | 5 m/s | 7/10 | 21 cm | 31 cm | 28 s |
+| `quad450_jetson` | onboard Jetson (50 ms, 29 % load) | calm | 9/10 | 7 cm | 19 cm | 21 s |
+| `quad450_jetson` | onboard | 5 m/s | 5/10, 4 gave up | 17 cm | 27 cm | 51 s |
 
 No crashes in 60 runs. "Gave up" means it could not settle over the marker within 60 s and
 landed in place, without tipping over. The error statistics are for the landings on the
@@ -132,7 +132,7 @@ pad. What stands out:
   ~6 cm/s error, and that error adds up in the blind last 0.7 m. This is why real
   precision-landing kits add a downward flow sensor and a rangefinder. (The flow's error
   floor of 2 cm/s and the 8 cm minimum range are modelled.)
-- Wind costs every drone about 10 cm, mostly in the blind last 0.7 m through the wind
+- Wind costs every drone 10–15 cm, mostly in the blind last 0.7 m through the wind
   shear (lesson 8).
 - The heavy 450 with slow 10" props is the weakest in wind. Its fixed camera tilts by
   10–18° to hold position, so the marker keeps sliding out of view around 1 m, and it
@@ -142,6 +142,9 @@ Each line is 10 landings with seeds 10–19 (wind, gusts, sensor errors, link
 loss, GPS error of the pad's coordinate). Gusts are 25 % of the mean wind. Error is the
 true distance between the drone's centre and the marker's centre after touchdown.
 Reproduce a line with `drone-sim land quad450_jetson --headless --runs 10 --wind 5 --seed 10`.
+With 10 landings per line, a change of one landing is noise: after the link-stall fix
+(frames are fresh after a stall) the ESP32 in wind went from 8/10 to 7/10, faster but
+with two landings 34 and 43 cm off.
 
 An earlier version of this page reported better numbers for wind (for example 7/10 for
 the 450). An independent review found that they included two bugs: tip-overs were

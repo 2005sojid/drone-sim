@@ -60,6 +60,27 @@ def test_negative_kv_is_rejected():
         parse_profile(raw)
 
 
+@pytest.mark.parametrize(
+    ("section", "values", "match"),
+    [
+        ("fc", {"land_speed_mps": 0.3}, "land_speed_mps"),  # touchdown would be missed
+        ("link", {"loss": 0.8, "loss_burst": 3}, "loss"),  # unreachable with 3-frame bursts
+        ("link", {"loss_burst": 0.5}, "loss_burst"),
+        ("link", {"stall_rate": 1.5}, "stall_rate"),
+    ],
+)
+def test_settings_the_models_cannot_honour_are_rejected(section, values, match):
+    raw = _raw("esp32_mini")
+    raw.setdefault(section, {}).update(values)
+    with pytest.raises(ConfigError, match=match):
+        parse_profile(raw)
+
+
+def test_shipped_profiles_pass_validation():
+    for name in list_profiles():
+        load_profile(name)  # raises if a shipped profile breaks a rule
+
+
 def test_measured_prop_coefficients_override_estimate(cfg):
     prop = dataclasses.replace(cfg.propeller, ct=0.123, cp=0.045)
     assert prop.thrust_coefficient == 0.123

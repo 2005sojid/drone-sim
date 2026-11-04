@@ -178,10 +178,12 @@ believes (control, and your code).
 Everything a vision feature needs to be honest about:
 
 - **Camera.** Rendered at the profile's resolution and fps, with motion blur over the
-  exposure, lens distortion and noise. The field of view in the profile is that of the
-  real, distorted image: the focal length is chosen so that the image edge sees exactly
-  that angle, and the ideal image is rendered with a margin, because barrel distortion
-  pulls in light from outside the pinhole frame.
+  exposure, lens distortion and noise. `fov_deg` in the profile is the horizontal field of
+  view of the real, distorted image (as in a datasheet): the focal length is chosen so
+  that the left and right image edges see exactly that angle. The ideal image is rendered
+  with a margin, because barrel distortion pulls in light from outside the pinhole frame.
+  A lens whose image corners would fall past the point where the distortion model folds
+  back is rejected with an error instead of rendering a wrong image.
 - **Compute.** Each profile lists benchmarks for its board (`compute.benchmarks`: ms per
   640×480 frame for ArUco, YOLO11n…). Latency scales with pixels. While the computer is
   busy, new frames are skipped. Its load sets its power draw, and the battery feels it.
@@ -189,7 +191,11 @@ Everything a vision feature needs to be honest about:
   jitter and JPEG compression. Losses come in bursts (a two-state Gilbert model with the
   profile's average rate and `loss_burst` frames per burst), and now and then a stall
   (`stall_rate`, `stall_ms`) holds a frame up. Frames arrive in order, as over TCP or
-  RTP: a stalled frame holds up the ones behind it. Commands come back the same way.
+  RTP. During a stall the sender is stuck in `send()`, as an MJPEG-over-TCP sender is:
+  frames the camera takes meanwhile are never sent, and the next frame after the stall
+  is fresh. The ground station buffers at most about two frames, then takes the newest.
+  Commands come back over the same radio with their own latency, jitter and burst
+  losses, but no stalls.
 
 Details and results: [precision-landing.md](precision-landing.md).
 

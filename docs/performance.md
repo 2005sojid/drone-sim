@@ -9,8 +9,10 @@ at the same rate, whatever the PC. The CV pipeline's timing comes from the **tar
 board's** benchmarks in the profile (a Pi 5 takes 43 ms per frame even if your PC needs
 2 ms). The CV camera renders the same image under every graphics setting.
 
-So a slow PC gives exactly the same flight, landing error and battery use. It just gets
-there slower than real time. When that happens the HUD shows an orange **`sim ×0.7`**
+So a slow PC gives the same flight, landing error and battery use; on the same machine
+the run is bit-for-bit identical. It just gets there slower than real time. (Across
+different GPUs or drivers the rendered CV image can differ in the last bit, so marker
+corners and trajectories may differ very slightly, but not because the PC is slower.) When that happens the HUD shows an orange **`sim ×0.7`**
 chip: 0.7 simulated seconds per real second. Headless runs (`--headless`, `--runs N`)
 do not care at all: they run as fast as the PC allows.
 
@@ -30,9 +32,10 @@ The HUD is always drawn at the window's full resolution, so text stays sharp eve
 
 **`auto`** reads the GPU name from OpenGL and starts at `high` on a discrete NVIDIA / AMD /
 Intel Arc card, `medium` on integrated graphics (Intel Iris Xe / UHD, AMD Radeon
-Graphics), and `low` on a software renderer. If the window then stays below 80 % of the
-target frame rate for 3 s, it steps down one preset and says so in the HUD. It only ever
-steps down, so it cannot flicker between presets.
+Graphics), and `low` on a software renderer. If the window's typical (median) frame rate
+over 3 s is below 80 % of the target, it steps down one preset and says so in the HUD.
+Single hitches (dragging the window, a resize) do not count. It only ever steps down, so
+it cannot flicker between presets.
 
 The window opens at 85 % of the screen (16:9). It is DPI-aware, so on a laptop with
 125–150 % display scaling it is not blurred by Windows. `F11` switches to fullscreen and

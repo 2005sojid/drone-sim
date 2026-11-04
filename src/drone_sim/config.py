@@ -364,11 +364,25 @@ def parse_profile(raw: dict[str, Any], source: Path | None = None) -> DroneConfi
     if sensors.velocity_source == "flow" and sensors.rangefinder_max_m <= 0:
         raise ConfigError(f"{where} [sensors]: optical flow needs a rangefinder_max_m > 0")
     link = _build(LinkConfig, raw.get("link", {}) or {}, f"{where} [link]")
+    if link.loss_burst < 1:
+        raise ConfigError(f"{where} [link]: loss_burst is a run length in frames, must be >= 1")
+    max_loss = link.loss_burst / (link.loss_burst + 1)  # bursts of this mean length
+    if not 0 <= link.loss < max_loss:
+        raise ConfigError(
+            f"{where} [link]: loss must be in [0, {max_loss:.2f}) for loss_burst "
+            f"{link.loss_burst:g}, got {link.loss!r}"
+        )
+    if not 0 <= link.stall_rate <= 1:
+        raise ConfigError(f"{where} [link]: stall_rate must be a fraction in [0, 1]")
 
     components = tuple(
         _build(ComponentConfig, c, f"{where} [components]") for c in raw.get("components", []) or []
     )
     fc = _build(FlightControllerConfig, raw.get("fc", {}) or {}, f"{where} [fc]")
+    if fc.land_speed_mps < 0.4:
+        # Below 1 m the descent slows to 60 %; it must stay clearly above the landing
+        # detector's "not moving" threshold (0.1 m/s), or touchdown is detected late.
+        raise ConfigError(f"{where} [fc]: land_speed_mps must be >= 0.4, got {fc.land_speed_mps}")
 
     return DroneConfig(
         name=str(raw.get("name") or (source.stem if source else "drone")),

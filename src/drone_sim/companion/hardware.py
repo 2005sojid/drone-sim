@@ -60,8 +60,9 @@ class Link:
         self.rng = np.random.default_rng(seed)
         loss = min(max(cfg.loss, 0.0), 0.9)
         self._p_recover = 1.0 / max(cfg.loss_burst, 1.0)  # bad -> good
-        self._p_fail = loss * self._p_recover / (1.0 - loss)  # good -> bad
+        self._p_fail = min(1.0, loss * self._p_recover / (1.0 - loss))  # good -> bad
         self._bad = False
+        self.last_stall_s = 0.0  # stall part of the last video_delay()
 
     def lost(self) -> bool:
         """Is the next packet lost? Long-run rate = ``cfg.loss``."""
@@ -74,12 +75,13 @@ class Link:
 
     def video_delay(self) -> float | None:
         """Air + codec latency of one video frame, or None if the frame is lost."""
+        self.last_stall_s = 0.0
         if self.lost():
             return None
         ms = self.cfg.video_latency_ms + abs(self.rng.normal(0.0, self.cfg.jitter_ms))
         if self.rng.random() < self.cfg.stall_rate:
-            ms += self.rng.exponential(self.cfg.stall_ms)
-        return ms / 1000.0
+            self.last_stall_s = self.rng.exponential(self.cfg.stall_ms) / 1000.0
+        return ms / 1000.0 + self.last_stall_s
 
     def command_delay(self) -> float:
         jitter = abs(self.rng.normal(0.0, self.cfg.jitter_ms * 0.5))

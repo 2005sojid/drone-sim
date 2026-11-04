@@ -60,7 +60,7 @@ a Pixhawk, an F405 board or an ESP32.
   [Details](docs/performance.md).
 - **Performance calculator:** `drone-sim info` prints mass breakdown, thrust-to-weight,
   hover throttle and current, compute share of the power budget, flight time and warnings.
-- Runs natively on **Windows**, Linux and macOS. 140+ tests, CI on every push.
+- Runs natively on **Windows**, Linux and macOS. 150+ tests, CI on every push.
 
 <table>
 <tr>
@@ -217,7 +217,7 @@ Details, equations and design choices: [docs/how-it-works.md](docs/how-it-works.
 
 ```powershell
 pip install -e ".[dev]"
-pytest              # 140+ tests: models, controller, sensors, CV, HUD, full landings per profile
+pytest              # 150+ tests: models, controller, sensors, CV, HUD, full landings per profile
 ruff check src tests
 ```
 

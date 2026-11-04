@@ -118,10 +118,15 @@ class Ui:
         return rect
 
     # ---- shapes ------------------------------------------------------------------------
-    def card(self, surf, rect: pygame.Rect, radius: float = 12, color=T.card) -> None:
+    def card(
+        self, surf, rect: pygame.Rect, radius: float = 12, color=T.card, alpha: int = 255
+    ) -> None:
+        """Rounded card. ``alpha`` fades the whole card (cached once, not per fade step)."""
         key = (rect.size, radius, color)
         img = self._card_cache.get(key)
         if img is None:
+            if len(self._card_cache) > 200:  # varying sizes (messages): stay bounded
+                self._card_cache.clear()
             ss = 2  # supersample the rounded corners
             w, h = rect.size
             big = pygame.Surface((w * ss, h * ss), pygame.SRCALPHA)
@@ -130,10 +135,13 @@ class Ui:
             pygame.draw.rect(big, T.card_border, big.get_rect(), width=ss, border_radius=r)
             img = pygame.transform.smoothscale(big, (w, h))
             self._card_cache[key] = img
+        if alpha < 255:
+            img = img.copy()
+            img.set_alpha(max(0, alpha))
         surf.blit(img, rect.topleft)
 
-    def pill(self, surf, rect: pygame.Rect, color) -> None:
-        self.card(surf, rect, rect.height / 2 / self.s, color)
+    def pill(self, surf, rect: pygame.Rect, color, alpha: int = 255) -> None:
+        self.card(surf, rect, rect.height / 2 / self.s, color, alpha)
 
     def chip(self, surf, text: str, pos, color, anchor="topleft", size=11.5) -> pygame.Rect:
         img = self.render(text, size, color, "ui", 600)

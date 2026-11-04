@@ -57,7 +57,10 @@ class Vehicle:
 
     def _new_estimator(self) -> None:
         self.estimator = StateEstimator(
-            self.cfg.sensors, seed=self.seed + 2, ideal=self.sensors_mode == "ideal"
+            self.cfg.sensors,
+            seed=self.seed + 2,
+            ideal=self.sensors_mode == "ideal",
+            sensor_height_m=self.sim.airframe.leg_height,
         )
 
     # ---- properties --------------------------------------------------------------------

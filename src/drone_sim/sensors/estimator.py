@@ -91,9 +91,14 @@ def _matrix_to_quat(r: np.ndarray) -> np.ndarray:
 
 
 class StateEstimator:
-    def __init__(self, cfg: SensorsConfig, seed: int = 0, ideal: bool = False) -> None:
+    def __init__(
+        self, cfg: SensorsConfig, seed: int = 0, ideal: bool = False, sensor_height_m: float = 0.0
+    ) -> None:
         self.cfg = cfg
         self.ideal = ideal
+        # The rangefinder and the flow sensor sit under the body, this far above the feet
+        # (``altitude``): their range limits and focus distance apply to their own height.
+        self.sensor_height = sensor_height_m
         self.rng = np.random.default_rng(seed)
         r = self.rng
         # Heading (magnetometer) is much worse than tilt (gravity), on every axis's own scale.
@@ -112,7 +117,8 @@ class StateEstimator:
         return self.cfg.velocity_source
 
     def _rangefinder_ok(self, altitude: float) -> bool:
-        return self.cfg.rangefinder_max_m > 0.0 and altitude < self.cfg.rangefinder_max_m
+        reach = altitude + self.sensor_height
+        return self.cfg.rangefinder_max_m > 0.0 and reach < self.cfg.rangefinder_max_m
 
     def estimate(self, truth: DroneState) -> DroneState:
         if self.ideal:
@@ -172,8 +178,8 @@ class StateEstimator:
 
     def _flow(self, truth: DroneState, rot_err: np.ndarray, dt: float):
         c = self.cfg
-        height = truth.altitude
-        if not self._rangefinder_ok(height):
+        height = truth.altitude + self.sensor_height  # of the sensor above the ground
+        if not self._rangefinder_ok(truth.altitude):
             sigma = 0.5  # above the rangefinder's range the flow cannot be scaled
         elif height < c.flow_min_m:
             sigma = 0.15  # closer than the lens can focus (PMW3901: ~8 cm)

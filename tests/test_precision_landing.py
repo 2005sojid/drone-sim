@@ -1,6 +1,8 @@
 """Camera, ArUco detection and the full precision landing. These render, so they need OpenGL
 (on a headless Linux CI: MUJOCO_GL=osmesa)."""
 
+import dataclasses
+
 import mujoco
 import numpy as np
 import pytest
@@ -118,9 +120,52 @@ def test_distorted_camera_has_no_black_corners_and_the_datasheet_fov(profile):
         img = cam.capture(v.sim.data, v.state, v.state).image
         for corner in (img[0, 0], img[0, -1], img[-1, 0], img[-1, -1]):
             assert int(corner.sum()) > 60  # not the black border of an undersized render
-        edge = np.array([[[cam.K[0, 2], -0.5]]])  # top edge of the image, centre column
-        y = cv2.undistortPoints(edge, cam.K, cam.dist)[0, 0, 1]
-        fov = 2 * np.degrees(np.arctan(abs(y)))
-        assert fov == pytest.approx(cfg.vertical_fov_deg, abs=0.3)
+        # fov_deg is the horizontal FOV: the left edge of the distorted image sees half of it.
+        # Project that ray with OpenCV's lens model: it must land on the outer pixel edge.
+        ray = np.array([[-np.tan(np.radians(cfg.fov_deg) / 2), 0.0, 1.0]])
+        px, _ = cv2.projectPoints(ray, np.zeros(3), np.zeros(3), cam.K, cam.dist)
+        assert px[0, 0, 0] == pytest.approx(-0.5, abs=0.05)
+        # The sampling map inverts the lens exactly, corners included.
+        (map_x, map_y), (mx, my) = cam._distortion_maps()
+        f, cx, cy = cam.K[0, 0], cam.K[0, 2], cam.K[1, 2]
+        for r, c in ((0, 0), (0, -1), (-1, 0), (-1, -1), (cam.height // 2, 0)):
+            xu, yu = (map_x[r, c] - mx - cx) / f, (map_y[r, c] - my - cy) / f
+            k = 1 + cfg.distortion_k1 * (xu * xu + yu * yu)
+            col, row = np.arange(cam.width)[c], np.arange(cam.height)[r]
+            assert xu * k * f + cx == pytest.approx(col, abs=0.01)
+            assert yu * k * f + cy == pytest.approx(row, abs=0.01)
     finally:
         cam.close()
+
+
+def test_impossible_lens_is_rejected():
+    """x(1 + k1 x^2) peaks for barrel distortion: a corner past the peak has no ray, so
+    such a config must fail loudly instead of rendering a wrong image."""
+    from drone_sim.physics.scene import FPV_CAMERA
+    from drone_sim.sensors.camera import CameraSensor
+
+    v = Vehicle("quad5_pi5_hailo", sensors="ideal")
+    cfg = dataclasses.replace(v.cfg.camera, fov_deg=120, distortion_k1=-0.1)
+    with pytest.raises(ValueError, match="too strong"):
+        CameraSensor(v.sim.model, v.sim.data, cfg, FPV_CAMERA, v.sim.body_id)
+
+
+def test_a_link_stall_does_not_deliver_a_burst_of_old_frames():
+    """An MJPEG/TCP sender is stuck in send() during a stall: the frames the camera took
+    meanwhile are never sent, so after the stall the next frame is fresh rather than a
+    queue of stale ones arriving together."""
+    v = Vehicle("esp32_mini", sensors="ideal")
+    pipe = VisionPipeline(v)
+    try:
+        pipe.link.cfg = dataclasses.replace(v.cfg.link, loss=0.0, stall_rate=0.3, stall_ms=500)
+        arrivals = []
+        for _ in range(int(8.0 / v.dt)):
+            arrivals += [r.available_at for r in pipe.update()]
+            v.step()
+        arrivals = np.array(arrivals)
+        assert pipe.stats.lost_link > 10  # frames taken while the sender was blocked
+        # never more than two results within one frame period (1/15 s)
+        per_window = np.searchsorted(arrivals, arrivals + 1 / 15) - np.arange(len(arrivals))
+        assert per_window.max() <= 2
+    finally:
+        pipe.close()

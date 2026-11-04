@@ -95,6 +95,23 @@ class Frame:
         return int(self.image.shape[0] * self.image.shape[1])
 
 
+def undistort_radius(rd: np.ndarray, k1: float) -> np.ndarray:
+    """Solve r_d = r_u (1 + k1 r_u^2) for r_u (normalised image radius) by Newton's method.
+
+    Starts from r_u = r_d and stays on the monotonic branch for radii the constructor
+    accepts; raises if it does not converge (instead of returning a wrong image)."""
+    ru = np.array(rd, dtype=np.float64)
+    if k1 == 0:
+        return ru
+    for _ in range(30):
+        g = ru * (1 + k1 * ru * ru) - rd
+        ru = ru - g / (1 + 3 * k1 * ru * ru)
+    residual = float(np.max(np.abs(ru * (1 + k1 * ru * ru) - rd), initial=0.0))
+    if not residual < 1e-9 or (k1 < 0 and np.max(ru, initial=0.0) * math.sqrt(-3 * k1) >= 1):
+        raise ValueError(f"lens distortion k1={k1} cannot be inverted over the image")
+    return ru
+
+
 class CameraSensor:
     def __init__(
         self,
@@ -117,13 +134,22 @@ class CameraSensor:
         self.rng = np.random.default_rng(seed)
         self.seq = 0
 
-        # The datasheet FOV is that of the real, distorted image: choose the focal length
-        # so that the image edge sees exactly that angle after distortion.
+        # The datasheet FOV (horizontal) is that of the real, distorted image: choose the
+        # focal length so that the left/right image edges see exactly that angle.
         k1 = cfg.distortion_k1
-        t = math.tan(math.radians(model.cam_fovy[self.cam_id]) / 2)
-        if 1 + k1 * t * t < 0.5:
-            raise ValueError(f"distortion_k1 {k1} is too strong for a {cfg.resolution} camera")
-        f = (self.height / 2) / (t * (1 + k1 * t * t))
+        t = math.tan(math.radians(cfg.fov_deg) / 2)
+        if not 0 < t < 20:
+            raise ValueError(f"fov_deg {cfg.fov_deg} must be between 0 and ~174 degrees")
+        f = (self.width / 2) / (t * (1 + k1 * t * t)) if 1 + k1 * t * t > 0 else -1.0
+        # Barrel distortion x_d = x_u (1 + k1 x_u^2) only maps outward up to
+        # x_u = 1/sqrt(-3 k1), where x_d peaks at 2 / (3 sqrt(-3 k1)). A corner beyond that
+        # has no ray: the lens model is not valid there.
+        corner = math.hypot(self.width / 2, self.height / 2) / f if f > 0 else math.inf
+        if k1 < 0 and corner > 0.95 * 2 / (3 * math.sqrt(-3 * k1)):
+            raise ValueError(
+                f"distortion_k1 {k1} is too strong for a {cfg.fov_deg} deg, "
+                f"{cfg.resolution[0]}x{cfg.resolution[1]} camera (the image corners have no ray)"
+            )
         self.K = np.array(
             [[f, 0, (self.width - 1) / 2], [0, f, (self.height - 1) / 2], [0, 0, 1.0]]
         )
@@ -156,12 +182,10 @@ class CameraSensor:
         f, cx, cy = self.K[0, 0], self.K[0, 2], self.K[1, 2]
         xs, ys = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
         xd, yd = (xs - cx) / f, (ys - cy) / f
-        xu, yu = xd.copy(), yd.copy()
-        k1 = self.cfg.distortion_k1
-        for _ in range(5):  # invert x_d = x_u (1 + k1 r_u^2) by fixed-point iteration
-            scale = 1.0 + k1 * (xu * xu + yu * yu)
-            xu, yu = xd / scale, yd / scale
-        map_x, map_y = xu * f + cx, yu * f + cy
+        rd = np.hypot(xd, yd).astype(np.float64)
+        ru = undistort_radius(rd, self.cfg.distortion_k1)
+        scale = np.divide(ru, rd, out=np.ones_like(ru), where=rd > 0)
+        map_x, map_y = xd * scale * f + cx, yd * scale * f + cy
         mx = max(0, math.ceil(max(-map_x.min(), map_x.max() - (w - 1))) + 1)
         my = max(0, math.ceil(max(-map_y.min(), map_y.max() - (h - 1))) + 1)
         maps = ((map_x + mx).astype(np.float32), (map_y + my).astype(np.float32))

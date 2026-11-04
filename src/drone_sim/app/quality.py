@@ -7,6 +7,7 @@ it just runs them slower than real time (shown as ``sim ×0.7`` in the HUD).
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 QUALITY_CHOICES = ("auto", "low", "medium", "high")
@@ -61,12 +62,15 @@ def gl_renderer_name(mj_renderer) -> str:
 class AdaptiveQuality:
     """In ``auto`` mode, step down one preset when the window cannot hold its frame rate.
 
-    It only steps down, never up, so it cannot oscillate. It waits a few seconds after
-    start and after each change, because creating renderers and the first frames are slow.
+    It only steps down, never up, so it cannot oscillate. It judges the *median* frame
+    time over a few seconds, so a single hitch (window drag, a resize, the OS) does not
+    count, but a GPU that is slow on every frame does. It waits after start and after each
+    change or renderer re-creation, because those first frames are slow.
     """
 
     WARMUP_S = 4.0
     WINDOW_S = 3.0
+    MIN_FRAMES = 15  # so that a couple of long hitches never make up the median
     THRESHOLD = 0.8  # fraction of the target fps
 
     def __init__(self, start: str, enabled: bool) -> None:
@@ -74,11 +78,17 @@ class AdaptiveQuality:
         self.enabled = enabled
         self._settle = self.WARMUP_S
         self._t = 0.0
-        self._frames = 0
+        self._dts: list[float] = []
+        self.measured_fps = 0.0  # median-based fps of the last full window
 
     @property
     def preset(self) -> Quality:
         return PRESETS[self.name]
+
+    def hold(self) -> None:
+        """Ignore the next few seconds (renderers were just re-created)."""
+        self._settle = self.WARMUP_S
+        self._t, self._dts = 0.0, []
 
     def update(self, wall_dt: float) -> str | None:
         """Feed the wall-clock frame time. Returns the new preset name when it changes."""
@@ -88,13 +98,15 @@ class AdaptiveQuality:
             self._settle -= wall_dt
             return None
         self._t += wall_dt
-        self._frames += 1
-        if self._t < self.WINDOW_S:
+        self._dts.append(wall_dt)
+        if self._t < self.WINDOW_S or len(self._dts) < self.MIN_FRAMES:
             return None
-        fps = self._frames / self._t
-        self._t, self._frames = 0.0, 0
-        if fps >= self.THRESHOLD * self.preset.fps:
+        dts = sorted(self._dts)
+        median = dts[len(dts) // 2]
+        self._t, self._dts = 0.0, []
+        self.measured_fps = 1.0 / median if median > 0 else math.inf
+        if self.measured_fps >= self.THRESHOLD * self.preset.fps:
             return None
         self.name = ORDER[ORDER.index(self.name) - 1]
-        self._settle = self.WARMUP_S
+        self.hold()
         return self.name

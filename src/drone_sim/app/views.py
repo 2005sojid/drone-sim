@@ -51,16 +51,17 @@ class ViewRenderer:
 
     def configure(
         self, width: int, height: int, samples: int, shadow: int, shadow_range_m=None
-    ) -> None:
-        """Change size or quality. The camera smoothing state is kept, so the view does not
-        jump when the window is resized."""
+    ) -> bool:
+        """Change size or quality; True if the GL renderer had to be re-created. The camera
+        smoothing state is kept, so the view does not jump when the window is resized."""
         settings = (width, height, samples, shadow, shadow_range_m)
         if settings == self._settings:
-            return
+            return False
         close_renderer(self.renderer)
         self.renderer = open_renderer(self.model, width, height, samples, shadow, shadow_range_m)
         self.width, self.height = width, height
         self._settings = settings
+        return True
 
     def reset_smoothing(self) -> None:
         self._yaw = None

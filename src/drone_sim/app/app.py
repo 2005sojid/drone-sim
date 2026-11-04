@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sys
 import time
+import warnings
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -70,6 +71,7 @@ class FlightApp:
         self.fullscreen = False
         flags = 0 if opts.headless else pygame.RESIZABLE
         self.screen = pygame.display.set_mode(size, flags)
+        self._limit_window_size()
         pygame.display.set_caption(f"drone-sim - {opts.profile}")
         self.clock = pygame.time.Clock()
 
@@ -159,8 +161,9 @@ class FlightApp:
                 q.shadow_range_m,
             )
             self._renderers[role] = r
-        else:
-            r.configure(w, h, q.samples, q.shadow, q.shadow_range_m)
+            self.quality.hold()
+        elif r.configure(w, h, q.samples, q.shadow, q.shadow_range_m):
+            self.quality.hold()  # re-creating a renderer is slow: not a sign of a slow GPU
         return r
 
     # ---- commands ----------------------------------------------------------------------
@@ -193,6 +196,8 @@ class FlightApp:
             self._close_mission()
             v.reset()
             self.flight_time = 0.0
+            self._rtf_samples.clear()  # sim time restarts at 0
+            self.rtf = 1.0
             for r in self._renderers.values():
                 r.reset_smoothing()
         elif cmd is Command.CAMERA:
@@ -213,10 +218,22 @@ class FlightApp:
             return
         if self.fullscreen:
             self.screen = pg.display.set_mode(self._windowed_size, pg.RESIZABLE)
+            self._limit_window_size()
         else:
             self._windowed_size = self.screen.get_size()
             self.screen = pg.display.set_mode((0, 0), pg.FULLSCREEN)
         self.fullscreen = not self.fullscreen
+
+    def _limit_window_size(self) -> None:
+        """Below 640x360 the HUD's two columns no longer fit side by side."""
+        if self.opts.headless:
+            return
+        try:
+            with warnings.catch_warnings():  # pygame-ce marks the bridge as deprecated
+                warnings.simplefilter("ignore", DeprecationWarning)
+                self.pg.Window.from_display_module().minimum_size = MIN_WINDOW
+        except Exception:  # older pygame / unusual drivers: only a convenience
+            pass
 
     # ---- autonomous mission ------------------------------------------------------------
     def _start_mission(self) -> None:
@@ -406,7 +423,7 @@ class FlightApp:
                     real_dt = min(wall_dt, 0.1)  # a stalled frame must not jump the sim
                     changed = self.quality.update(wall_dt)
                     if changed:
-                        fps = self.clock.get_fps()
+                        fps = self.quality.measured_fps
                         v.fc.say(f"graphics: {fps:.0f} fps, lowering quality to {changed}")
                 self._handle_events()
                 sticks, commands = self.sticks_source.read(real_dt, self._context())
@@ -496,11 +513,15 @@ def save_frames(frames: list[np.ndarray], path: str, fps: int) -> None:
     print(f"recorded {len(frames)} frames -> {out}")
 
 
+MIN_WINDOW = (640, 360)
+
+
 def default_window_size(pygame) -> tuple[int, int]:
     """16:9 window filling 85 % of the screen, so the HUD is drawn large and sharp."""
     try:
         dw, dh = pygame.display.get_desktop_sizes()[0]
     except (pygame.error, IndexError, AttributeError):
         return 1280, 720
-    w = max(960, int(min(dw * 0.85, dh * 0.85 * 16 / 9)))
+    # 85 % leaves room for the taskbar and title bar even on a 1024x600 netbook screen.
+    w = max(MIN_WINDOW[0], int(min(dw * 0.85, dh * 0.85 * 16 / 9)))
     return w // 2 * 2, int(w * 9 / 16) // 2 * 2
