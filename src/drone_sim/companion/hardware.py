@@ -52,16 +52,34 @@ class ComputeUnit:
 
 
 class Link:
+    """A radio link. Losses come in bursts (two-state Gilbert model with the profile's
+    average loss rate), and now and then a stall holds a frame up for a few hundred ms."""
+
     def __init__(self, cfg: LinkConfig, seed: int = 0) -> None:
         self.cfg = cfg
         self.rng = np.random.default_rng(seed)
+        loss = min(max(cfg.loss, 0.0), 0.9)
+        self._p_recover = 1.0 / max(cfg.loss_burst, 1.0)  # bad -> good
+        self._p_fail = loss * self._p_recover / (1.0 - loss)  # good -> bad
+        self._bad = False
+
+    def lost(self) -> bool:
+        """Is the next packet lost? Long-run rate = ``cfg.loss``."""
+        if self.cfg.loss <= 0:
+            return False
+        flip = self._p_recover if self._bad else self._p_fail
+        if self.rng.random() < flip:
+            self._bad = not self._bad
+        return self._bad
 
     def video_delay(self) -> float | None:
         """Air + codec latency of one video frame, or None if the frame is lost."""
-        if self.rng.random() < self.cfg.loss:
+        if self.lost():
             return None
-        jitter = abs(self.rng.normal(0.0, self.cfg.jitter_ms))
-        return (self.cfg.video_latency_ms + jitter) / 1000.0
+        ms = self.cfg.video_latency_ms + abs(self.rng.normal(0.0, self.cfg.jitter_ms))
+        if self.rng.random() < self.cfg.stall_rate:
+            ms += self.rng.exponential(self.cfg.stall_ms)
+        return ms / 1000.0
 
     def command_delay(self) -> float:
         jitter = abs(self.rng.normal(0.0, self.cfg.jitter_ms * 0.5))

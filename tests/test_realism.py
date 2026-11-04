@@ -1,5 +1,6 @@
 """Wind, sensor errors, companion-computer timing and the GUIDED velocity mode."""
 
+import dataclasses
 import math
 
 import numpy as np
@@ -202,3 +203,88 @@ def test_guided_lands_and_disarms_without_tipping_over_when_drifting():
     tilt = math.degrees(math.acos(min(1.0, v.state.rotation[2, 2])))
     assert tilt < 40
     assert not v.state.crashed
+
+
+def test_guided_holds_altitude_when_setpoints_stop(guided):
+    v = guided
+    z0 = v.state.position[2]
+    v.run(6.0)  # no setpoints at all: the FC must not drift on a zero climb rate
+    assert abs(v.state.position[2] - z0) < 0.15
+
+
+@pytest.mark.parametrize("profile", ["quad5_pi5_hailo", "quad450_jetson"])
+def test_switching_to_guided_after_takeoff_keeps_the_altitude(profile):
+    """ALT_HOLD and GUIDED share the climb-rate loop: its integrator must carry over."""
+    v = Vehicle(profile, sensors="ideal")
+    v.set_sticks(Sticks(throttle=0.5))
+    v.takeoff()
+    while v.fc.auto == "takeoff" and v.state.time < 20:
+        v.step()
+    z0 = v.state.position[2]
+    v.set_mode(FlightMode.GUIDED)
+    low = z0
+    for _ in range(int(5 / v.dt)):
+        v.set_velocity(0.0, 0.0, 0.0)
+        v.step()
+        low = min(low, v.state.position[2])
+    assert z0 - low < 0.15
+
+
+@pytest.mark.parametrize("vz", [-0.105, -0.25, -0.5])
+def test_landing_detector_does_not_fire_during_a_descent_in_the_air(vz):
+    """A slow, steady descent tracks its setpoint: that is not the ground pushing back."""
+    v = Vehicle("quad5_pi5_hailo", wind=WindConfig(speed_mps=5.0, gust_mps=1.5), seed=4)
+    v.set_sticks(Sticks(throttle=0.5))
+    v.takeoff(6.0)
+    v.run(8.0)
+    v.set_mode(FlightMode.GUIDED)
+    contact = 0
+    while v.state.altitude > 1.0:
+        v.set_velocity(0.0, 0.0, vz)
+        v.step()
+        contact += v.fc.ground_contact
+    assert contact == 0
+    assert v.armed
+
+
+def test_heading_error_is_larger_than_tilt_error():
+    truth = _hover_state()
+    errs = []
+    for seed in range(150):
+        e = StateEstimator(SensorsConfig(attitude_noise_deg=0.3, heading_noise_deg=2.0), seed)
+        for k in range(0, 2001, 200):  # 100 s: long after the initial value is forgotten
+            out = e.estimate(dataclasses.replace(truth, time=k * 0.05))
+        errs.append(np.degrees(out.euler - truth.euler))
+    std = np.std(np.array(errs), axis=0)
+    assert std[0] == pytest.approx(0.3, rel=0.3)
+    assert std[1] == pytest.approx(0.3, rel=0.3)
+    assert std[2] == pytest.approx(2.0, rel=0.3)
+
+
+def test_flow_velocity_is_rotated_by_the_heading_error():
+    """Flow is measured in the body frame: a heading error turns the velocity with it."""
+    truth = dataclasses.replace(_hover_state(), velocity=np.array([1.0, 0.0, 0.0]), altitude=1.0)
+    cfg = SensorsConfig(
+        velocity_source="flow", rangefinder_max_m=4, flow_noise_per_m=0.0, heading_noise_deg=5.0
+    )
+    e = StateEstimator(cfg, seed=1)
+    out = e.estimate(truth)
+    yaw_err = out.euler[2] - truth.euler[2]
+    heading = math.atan2(out.velocity[1], out.velocity[0])
+    assert abs(yaw_err) > math.radians(0.5)
+    assert heading == pytest.approx(yaw_err, abs=0.03)  # 0.02 m/s noise floor at 1 m/s
+
+
+def test_link_losses_come_in_bursts_at_the_configured_rate():
+    link = Link(LinkConfig(loss=0.1, loss_burst=4.0, stall_rate=0.0), seed=5)
+    lost = np.array([link.lost() for _ in range(100_000)])
+    assert lost.mean() == pytest.approx(0.1, abs=0.01)
+    starts = np.flatnonzero(lost[1:] & ~lost[:-1])
+    assert lost.sum() / max(len(starts), 1) == pytest.approx(4.0, rel=0.15)  # mean burst
+
+
+def test_link_stalls_add_occasional_long_delays():
+    link = Link(LinkConfig(jitter_ms=10, loss=0.0, stall_rate=0.05, stall_ms=200), seed=6)
+    delays = np.array([link.video_delay() for _ in range(20_000)])
+    long = delays > 0.080 + 0.060  # well beyond the jitter
+    assert long.mean() == pytest.approx(0.05 * math.exp(-60 / 200), rel=0.2)

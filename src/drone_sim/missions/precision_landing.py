@@ -33,7 +33,7 @@ from enum import StrEnum
 import numpy as np
 
 from drone_sim.companion.runtime import CommandChannel, VisionPipeline, VisionResult
-from drone_sim.fc.controller import FlightMode, Sticks
+from drone_sim.fc.controller import TIP_OVER, FlightMode, Sticks
 from drone_sim.physics.scene import LANDING_MARKER_SIZE_M, LANDING_TARGET_XY
 from drone_sim.vehicle import Vehicle
 
@@ -49,11 +49,12 @@ class Phase(StrEnum):
     FINAL = "FINAL"
     LANDED = "LANDED"
     ABORT = "ABORT"
+    OFF_PAD = "OFF PAD"  # gave up and landed in place
     CRASHED = "CRASHED"
     CANCELLED = "CANCELLED"
 
 
-DONE = (Phase.LANDED, Phase.CRASHED, Phase.CANCELLED)
+DONE = (Phase.LANDED, Phase.OFF_PAD, Phase.CRASHED, Phase.CANCELLED)
 
 
 @dataclass
@@ -102,6 +103,8 @@ class LandingReport:
     def summary(self) -> str:
         if self.landed:
             res = f"landed {self.error_m * 100:4.0f} cm from the marker centre"
+        elif self.phase is Phase.OFF_PAD:
+            res = f"gave up, landed {self.error_m * 100:.0f} cm from the marker"
         else:
             res = self.phase.value.lower()
         return (
@@ -151,7 +154,8 @@ class PrecisionLanding:
         self.log: list[tuple[float, str]] = []
         self.target: np.ndarray | None = None  # marker xy in the odometry frame
         self.odom = np.zeros(3)  # integral of the estimated velocity
-        self._odom_hist: deque = deque(maxlen=400)  # (t, odom), ~0.8 s at 500 Hz
+        # (t, odom) for the last 3 s: longer than any vision latency, link stalls included
+        self._odom_hist: deque = deque(maxlen=int(3.0 / vehicle.dt) + 1)
         self.n_obs = 0
         self.last_seen = -1e9
         self.last_h = self.search_alt
@@ -210,6 +214,11 @@ class PrecisionLanding:
             self.last_h = obs.height
             self._h_ref_z = self._odom_at(f.t_capture)[2]
 
+    @staticmethod
+    def commit_radius(h: float) -> float:
+        """Largest estimated error at which the blind final descent may start."""
+        return 0.10 + 0.06 * h
+
     def height_above_pad(self) -> float:
         """Height above the pad: the last vision fix, carried forward by the FC's estimate."""
         return self.last_h + (self.odom[2] - self._h_ref_z)
@@ -266,8 +275,13 @@ class PrecisionLanding:
         if self.phase in DONE:
             return
         if self._started and not v.armed:
-            msgs = v.messages()
-            self._set(Phase.LANDED, msgs[-1] if msgs else "disarmed")
+            reason = v.fc.disarm_reason or "disarmed"
+            if reason == TIP_OVER:
+                self._set(Phase.CRASHED, reason)
+            elif self.phase is Phase.ABORT:
+                self._set(Phase.OFF_PAD, reason)
+            else:
+                self._set(Phase.LANDED, reason)
             return
 
         seen_recently = self.now - self.last_seen < 0.4
@@ -313,7 +327,15 @@ class PrecisionLanding:
         elif ph in (Phase.ALIGN, Phase.LOST, Phase.FINAL):
             self._align(seen_recently)
         elif ph is Phase.ABORT:
-            self.cmd.send(0.0, 0.0, -p.descent_slow)
+            # Land in place at a normal landing speed: the FC's landing detector (like
+            # PX4's) only trusts "not moving" when a clear descent is commanded. Creeping
+            # down, it would not notice the ground and keep tilting into the wind.
+            # Low down, wait for a gust to pass instead of touching down sliding.
+            est = v.estimate
+            vz = p.descent_final if est.altitude > 1.0 else 0.3
+            if est.altitude < 0.5 and float(np.hypot(*est.velocity[:2])) > 0.2:
+                vz = 0.0
+            self.cmd.send(0.0, 0.0, -vz)
 
     def _align(self, seen_recently: bool) -> None:
         p, est = self.p, self.v.estimate
@@ -324,7 +346,10 @@ class PrecisionLanding:
         h = self.height_above_pad()
         if self.phase is not Phase.FINAL:
             unseen = self.now - self.last_seen
-            if h < self.final_h and unseen > 0.5 * p.lost_hold_s and dist < 0.25:
+            # Below final_h the marker no longer fits the frame. Commit blind only when
+            # close and not drifting: from here on nothing can correct the error.
+            drift = float(np.hypot(*est.velocity[:2]))
+            if h < self.final_h and unseen > 0.5 * p.lost_hold_s and dist < 0.15 and drift < 0.15:
                 self._set(Phase.FINAL, f"marker too close to see at {h:.2f} m, committing")
                 return
             if unseen > p.lost_hold_s:
@@ -338,6 +363,7 @@ class PrecisionLanding:
                         self._set(Phase.ABORT, "too many retries, landing in place")
                         return
                     self.n_obs = 0
+                    self._align_start = None  # a new attempt gets the full align time
                     self._waypoints = self._spiral()
                     self.alt_sp = self.search_alt
                     self._set(Phase.SEARCH, "searching again")
@@ -348,7 +374,7 @@ class PrecisionLanding:
                 return
             if self.phase is Phase.LOST and seen_recently:
                 self._set(Phase.ALIGN, "marker re-acquired")
-            if h < self.final_h and dist < 0.08 + 0.06 * h:
+            if h < self.final_h and dist < self.commit_radius(h) and drift < 0.2:
                 self._set(Phase.FINAL, f"committing at {h:.2f} m, error {dist:.2f} m")
 
         final = self.phase is Phase.FINAL
@@ -362,11 +388,18 @@ class PrecisionLanding:
             vxy *= vmax / n
         cone = 0.15 + 0.12 * h  # ~7 deg off the vertical: the marker stays well in view
         rate = p.descent_fast if h > p.slow_below else p.descent_slow
+        # Last stretch before the commit height: descend at full rate only within the commit
+        # radius, creep while centring, and below final_h hold until centred. With the
+        # wider cone the drone would arrive at final_h off centre, never commit, and touch
+        # down in ALIGN with that error.
+        approach = h < self.final_h + 0.3
+        if approach:
+            cone = min(cone, self.commit_radius(h))
         if final:
             vz = -p.descent_final
         elif dist < cone:
             vz = -rate
-        elif dist < 2 * cone:
+        elif dist < 2 * cone and h > self.final_h:
             vz = -0.3 * rate
         else:
             vz = 0.0
@@ -376,7 +409,10 @@ class PrecisionLanding:
     def report(self) -> LandingReport:
         s, st = self.v.state, self.vision.stats
         landed = self.phase is Phase.LANDED
-        err = float(np.hypot(*(s.position[:2] - np.array(self.p.hint_xy)))) if landed else None
+        on_ground = self.phase in (Phase.LANDED, Phase.OFF_PAD)
+        # Error from where the marker really is (the hint is only the GPS guess of it).
+        miss = s.position[:2] - np.array(LANDING_TARGET_XY)
+        err = float(np.hypot(*miss)) if on_ground else None
         return LandingReport(
             profile=self.v.cfg.name,
             phase=self.phase,

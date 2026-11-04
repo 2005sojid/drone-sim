@@ -77,6 +77,7 @@ class VisionPipeline:
         self.stats = PipelineStats()
         self.last_result: VisionResult | None = None
         self._next_capture = 0.0
+        self._last_arrival = 0.0
         self._pending: list = []
         self._tie = itertools.count()
 
@@ -115,9 +116,14 @@ class VisionPipeline:
             if delay is None:
                 st.lost_link += 1
                 return
-            ready += delay
-        if not self.compute.free(ready):
-            st.dropped_busy += 1  # the computer is still on an older frame: this one is skipped
+            # The stream delivers frames in order (MJPEG over TCP, or RTP's jitter buffer):
+            # a frame cannot overtake the one before it, and queues behind a stall.
+            ready = max(ready + delay, self._last_arrival)
+            self._last_arrival = ready
+        if self.onboard and not self.compute.free(ready):
+            # The CV loop takes the newest camera frame when it is free: while it is still
+            # on an older frame, this one is skipped.
+            st.dropped_busy += 1
             return
         v = self.vehicle
         frame = self.camera.capture(v.sim.data, v.state, v.estimate)
@@ -125,7 +131,9 @@ class VisionPipeline:
         if self.link is not None:
             frame.image, nbytes = self.link.compress(frame.image)
             st.link_bytes += nbytes
-        done = self.compute.start(ready, self.compute.latency(self.WORKLOAD, frame.pixels))
+        # A ground station reads the stream from a socket buffer: frames queue, none skipped.
+        start = max(ready, self.compute.busy_until)
+        done = self.compute.start(start, self.compute.latency(self.WORKLOAD, frame.pixels))
         obs = self.detector.observe(frame)
         st.processed += 1
         st.detections += obs is not None
@@ -148,7 +156,7 @@ class CommandChannel:
         if self.link is None:
             delay = self.vehicle.cfg.link.fc_latency_ms / 1000
         else:
-            if self.link.rng.random() < self.link.cfg.loss:
+            if self.link.lost():
                 self.lost += 1
                 return
             delay = self.link.command_delay()

@@ -98,3 +98,29 @@ def test_precision_landing_in_wind():
     r = run_landing(v, seed=2)
     assert r.phase is Phase.LANDED, r.log
     assert r.error_m < 0.4
+
+
+@pytest.mark.parametrize("profile", ["quad5_pi5_hailo", "esp32_mini"])
+def test_distorted_camera_has_no_black_corners_and_the_datasheet_fov(profile):
+    """Barrel distortion pulls in light from outside the pinhole frame: the camera renders
+    a margin for it, and its focal length makes the image edge see the spec'd FOV."""
+    import cv2
+
+    from drone_sim.physics.scene import FPV_CAMERA
+    from drone_sim.sensors.camera import CameraSensor
+
+    v = Vehicle(profile, sensors="ideal")
+    _place(v, [0.0, 0.0, 1.5])
+    cfg = v.cfg.camera
+    assert cfg.distortion_k1 < 0
+    cam = CameraSensor(v.sim.model, v.sim.data, cfg, FPV_CAMERA, v.sim.body_id)
+    try:
+        img = cam.capture(v.sim.data, v.state, v.state).image
+        for corner in (img[0, 0], img[0, -1], img[-1, 0], img[-1, -1]):
+            assert int(corner.sum()) > 60  # not the black border of an undersized render
+        edge = np.array([[[cam.K[0, 2], -0.5]]])  # top edge of the image, centre column
+        y = cv2.undistortPoints(edge, cam.K, cam.dist)[0, 0, 1]
+        fov = 2 * np.degrees(np.arctan(abs(y)))
+        assert fov == pytest.approx(cfg.vertical_fov_deg, abs=0.3)
+    finally:
+        cam.close()

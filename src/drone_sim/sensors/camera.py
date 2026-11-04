@@ -27,6 +27,41 @@ PROP_GROUP = 1
 _MJ_TO_CV = np.diag([1.0, -1.0, -1.0])
 
 
+# The CV camera always renders with these settings, whatever the graphics preset of the
+# window: what the detector sees must not depend on the host's GPU or quality setting.
+SENSOR_SHADOW = 4096
+SENSOR_SHADOW_RANGE_M = 6.0  # the camera never sees further than ~6 m around the drone
+SENSOR_SAMPLES = 4
+
+
+def open_renderer(
+    model: mujoco.MjModel,
+    width: int,
+    height: int,
+    samples: int,
+    shadow: int,
+    shadow_range_m: float | None = None,
+) -> mujoco.Renderer:
+    """A MuJoCo renderer with its own MSAA and shadow-map size.
+
+    The GL context sizes its offscreen buffer, MSAA and shadow map from ``model.vis`` at
+    creation. Setting them to exactly this renderer's needs (and restoring them after)
+    lets each renderer use any window size and keeps small renderers small.
+    ``shadow_range_m``: half-size of the area around the drone that gets shadows (the
+    smaller, the sharper the shadow edges for the same map size).
+    """
+    g, q, mp = model.vis.global_, model.vis.quality, model.vis.map
+    saved = (g.offwidth, g.offheight, q.offsamples, q.shadowsize, mp.shadowclip)
+    g.offwidth, g.offheight = int(width), int(height)
+    q.offsamples, q.shadowsize = int(samples), int(shadow)
+    if shadow_range_m is not None:
+        mp.shadowclip = shadow_range_m / model.stat.extent
+    try:
+        return mujoco.Renderer(model, height=int(height), width=int(width))
+    finally:
+        g.offwidth, g.offheight, q.offsamples, q.shadowsize, mp.shadowclip = saved
+
+
 def close_renderer(renderer: mujoco.Renderer) -> None:
     """Close a MuJoCo renderer without breaking the others.
 
@@ -77,18 +112,30 @@ class CameraSensor:
         if self.cam_id < 0:
             raise ValueError(f"camera '{camera_name}' not in the model")
         self.width, self.height = cfg.resolution
-        self.renderer = mujoco.Renderer(model, height=self.height, width=self.width)
         self.option = mujoco.MjvOption()
         self.option.geomgroup[PROP_GROUP] = 0
         self.rng = np.random.default_rng(seed)
         self.seq = 0
 
-        fovy = math.radians(model.cam_fovy[self.cam_id])
-        f = (self.height / 2) / math.tan(fovy / 2)
+        # The datasheet FOV is that of the real, distorted image: choose the focal length
+        # so that the image edge sees exactly that angle after distortion.
+        k1 = cfg.distortion_k1
+        t = math.tan(math.radians(model.cam_fovy[self.cam_id]) / 2)
+        if 1 + k1 * t * t < 0.5:
+            raise ValueError(f"distortion_k1 {k1} is too strong for a {cfg.resolution} camera")
+        f = (self.height / 2) / (t * (1 + k1 * t * t))
         self.K = np.array(
             [[f, 0, (self.width - 1) / 2], [0, f, (self.height - 1) / 2], [0, 0, 1.0]]
         )
-        self.dist = np.array([cfg.distortion_k1, 0.0, 0.0, 0.0, 0.0])
+        self.dist = np.array([k1, 0.0, 0.0, 0.0, 0.0])
+        # Barrel distortion pulls in light from outside the pinhole frame, so the ideal
+        # image is rendered with a margin (same focal length, wider field of view).
+        self._maps, (mx, my) = self._distortion_maps() if k1 else (None, (0, 0))
+        self.render_size = (self.width + 2 * mx, self.height + 2 * my)
+        self.render_fovy = math.degrees(2 * math.atan((self.render_size[1] / 2) / f))
+        self.renderer = open_renderer(
+            model, *self.render_size, SENSOR_SAMPLES, SENSOR_SHADOW, SENSOR_SHADOW_RANGE_M
+        )
 
         # Extrinsics in the body frame (fixed mount), read from the model.
         mujoco.mj_forward(model, data)
@@ -96,14 +143,15 @@ class CameraSensor:
         r_wc = data.cam_xmat[self.cam_id].reshape(3, 3)
         self.cam_to_body = r_wb.T @ r_wc @ _MJ_TO_CV
         self.cam_pos_body = r_wb.T @ (data.cam_xpos[self.cam_id] - data.xpos[body_id])
-        self._maps = self._distortion_maps() if cfg.distortion_k1 else None
         self._noise_bank: np.ndarray | None = None
 
     def close(self) -> None:
         close_renderer(self.renderer)
 
     def _distortion_maps(self):
-        """For each output (distorted) pixel, where to sample the ideal pinhole render."""
+        """For each output (distorted) pixel, where to sample the ideal pinhole render.
+
+        Returns the maps (in the coordinates of a render with a margin) and the margin."""
         h, w = self.height, self.width
         f, cx, cy = self.K[0, 0], self.K[0, 2], self.K[1, 2]
         xs, ys = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
@@ -113,7 +161,11 @@ class CameraSensor:
         for _ in range(5):  # invert x_d = x_u (1 + k1 r_u^2) by fixed-point iteration
             scale = 1.0 + k1 * (xu * xu + yu * yu)
             xu, yu = xd / scale, yd / scale
-        return (xu * f + cx).astype(np.float32), (yu * f + cy).astype(np.float32)
+        map_x, map_y = xu * f + cx, yu * f + cy
+        mx = max(0, math.ceil(max(-map_x.min(), map_x.max() - (w - 1))) + 1)
+        my = max(0, math.ceil(max(-map_y.min(), map_y.max() - (h - 1))) + 1)
+        maps = ((map_x + mx).astype(np.float32), (map_y + my).astype(np.float32))
+        return maps, (mx, my)
 
     def _blur(self, img: np.ndarray, truth: DroneState) -> tuple[np.ndarray, float]:
         exposure = self.cfg.exposure_ms / 1000.0
@@ -138,19 +190,27 @@ class CameraSensor:
         return cv2.filter2D(img, -1, kernel), length
 
     def _add_noise(self, img: np.ndarray) -> np.ndarray:
-        # Drawing ~1 M normal samples per frame is slow; a bank of pre-drawn noise fields,
-        # picked and shifted at random, is statistically the same for a detector.
+        # Drawing ~1 M normal samples per frame is slow; a bank of pre-drawn noise fields
+        # (twice the image height, read at a random row offset) is statistically the same
+        # for a detector. Integer noise: the sensor's output is quantised anyway.
+        h = img.shape[0]
         if self._noise_bank is None:
-            shape = (4, *img.shape)
-            self._noise_bank = (
-                self.rng.standard_normal(shape, dtype=np.float32) * self.cfg.noise_std
-            )
-        field_ = self._noise_bank[self.rng.integers(len(self._noise_bank))]
-        field_ = np.roll(field_, int(self.rng.integers(img.shape[0])), axis=0)
-        return np.clip(img + field_, 0, 255).astype(np.uint8)
+            shape = (4, 2 * h, *img.shape[1:])
+            noise = self.rng.standard_normal(shape, dtype=np.float32) * self.cfg.noise_std
+            self._noise_bank = np.rint(noise).astype(np.int16)
+        k, off = int(self.rng.integers(len(self._noise_bank))), int(self.rng.integers(h))
+        out = img.astype(np.int16)
+        out += self._noise_bank[k, off : off + h]
+        np.clip(out, 0, 255, out=out)
+        return out.astype(np.uint8)
 
     def capture(self, data: mujoco.MjData, truth: DroneState, estimate: DroneState) -> Frame:
-        self.renderer.update_scene(data, camera=self.camera_name, scene_option=self.option)
+        fovy = self.model.cam_fovy[self.cam_id]
+        self.model.cam_fovy[self.cam_id] = self.render_fovy  # the render with its margin
+        try:
+            self.renderer.update_scene(data, camera=self.camera_name, scene_option=self.option)
+        finally:
+            self.model.cam_fovy[self.cam_id] = fovy
         img = self.renderer.render()
         img, blur = self._blur(img, truth)
         if self._maps is not None:

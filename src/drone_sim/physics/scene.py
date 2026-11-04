@@ -104,11 +104,14 @@ def _drone_xml(cfg: DroneConfig, af: Airframe, spawn: tuple[float, float, float]
             'contype="0" conaffinity="0" group="1"/>'
         )
 
+    # Landing gear sits under the arms, 70 % of the way out (as on an F450 with legs), never
+    # inside the body. A stance as narrow as the body tips over at ~20 deg with tall legs.
     leg_len = af.leg_height
+    leg_r_xy = max(0.7 * af.arm_length, 0.7 * math.hypot(hx, hy)) / math.sqrt(2)
     for sx in (1, -1):
         for sy in (1, -1):
-            lx, ly = sx * hx * 0.7, sy * hy * 0.7
-            top = -hz
+            lx, ly = sx * leg_r_xy, sy * leg_r_xy
+            top = 0.0  # from the arm down; the foot (and so the rest height) is unchanged
             bottom = -hz - leg_len + leg_r
             parts.append(
                 f'<geom name="leg{sx}{sy}" type="capsule" '

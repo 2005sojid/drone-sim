@@ -31,6 +31,7 @@ from enum import StrEnum
 import numpy as np
 
 from drone_sim.config import DroneConfig, G
+from drone_sim.fastmath import clamp, clip, cross3
 from drone_sim.fc.mixer import Mixer
 from drone_sim.physics.airframe import Airframe
 from drone_sim.physics.propulsion import RotorModel
@@ -47,6 +48,8 @@ class FlightMode(StrEnum):
 
 PILOT_MODES = (FlightMode.ANGLE, FlightMode.ALT_HOLD)
 GUIDED_TIMEOUT_S = 0.5
+TIP_OVER = "tipping over on touchdown"
+V_STILL = 0.1  # m/s: below this the landing detector calls the drone "not moving vertically"
 
 
 @dataclass
@@ -185,7 +188,9 @@ class FlightController:
         self.guided_sp = VelocitySetpoint()
         self._guided_timed_out = False
         self._landed_timer = 0.0
+        self._descend_t = 0.0
         self.ground_contact = False
+        self.disarm_reason = ""
         self._disarm_timer = 0.0
         self._now = 0.0
         self.telemetry: dict = {}
@@ -224,6 +229,7 @@ class FlightController:
     def disarm(self, reason: str = "") -> None:
         if self.armed:
             self.say("DISARMED" + (f": {reason}" if reason else ""))
+            self.disarm_reason = reason
         self.armed = False
         self.auto = None
         self.landed = True
@@ -235,12 +241,17 @@ class FlightController:
             self.vel_i[:] = 0.0
             self.guided_sp = VelocitySetpoint(time=state.time)
             self._guided_timed_out = False
-        if mode in (FlightMode.ALT_HOLD, FlightMode.GUIDED):
+        climb_rate_loop = (FlightMode.ALT_HOLD, FlightMode.GUIDED)
+        if mode in climb_rate_loop:
             self.z_target = state.position[2]
-            # Bumpless transfer: start the climb-rate integrator at the current thrust.
-            tilt = max(state.rotation[2, 2], 0.5)
-            accel = self.collective * tilt / self.mass - G
-            self.vz_i = accel / self.gains.vz_ki if self.gains.vz_ki else 0.0
+            if self.mode not in climb_rate_loop and self.gains.vz_ki:
+                # Bumpless transfer from ANGLE: choose the integrator so that the first
+                # command (setpoint 0, so error = -vz) gives the thrust we have now.
+                # Between ALT_HOLD and GUIDED the loop is the same: keep its integrator.
+                tilt = max(state.rotation[2, 2], 0.6)
+                accel = self.collective * tilt / self.mass - G
+                err = -float(state.velocity[2])
+                self.vz_i = (accel - self.gains.vz_kp * err) / self.gains.vz_ki
         if mode is FlightMode.ANGLE:
             self.auto = None
         self.mode = mode
@@ -365,7 +376,7 @@ class FlightController:
             self.z_target = z
         else:
             climb_cap = lim.max_climb_mps * (0.8 if self.auto == "takeoff" else 1.0)
-            vz_sp = float(np.clip(g.z_kp * (self.z_target - z), -lim.max_descent_mps, climb_cap))
+            vz_sp = clamp(float(g.z_kp * (self.z_target - z)), -lim.max_descent_mps, climb_cap)
             if self.auto == "takeoff" and abs(self.z_target - z) < 0.15:
                 self.auto = None
                 self.say("takeoff complete, holding altitude")
@@ -386,18 +397,25 @@ class FlightController:
                 return 0.0, True
 
         err = vz_sp - vz
-        self.vz_i = float(np.clip(self.vz_i + err * dt, -4.0 / g.vz_ki, 4.0 / g.vz_ki))
+        self.vz_i = clamp(float(self.vz_i + err * dt), -4.0 / g.vz_ki, 4.0 / g.vz_ki)
         accel = g.vz_kp * err + g.vz_ki * self.vz_i
         tilt = max(state.rotation[2, 2], 0.6)
-        collective = float(np.clip(self.mass * (G + accel) / tilt, 0.0, max_collective))
+        collective = clamp(float(self.mass * (G + accel) / tilt), 0.0, max_collective)
 
-        # Landing detector (like PX4's / ArduPilot's): we ask to go down but are not moving,
-        # so the ground is in the way; or we barely need any thrust to stay put. The timer
-        # leaks instead of resetting, so bounces and sensor noise do not restart it.
+        # Landing detector (like PX4's / ArduPilot's). "Blocked": a clear descent has been
+        # commanded for a while, but we are not moving and the thrust is already below
+        # hover, so the ground is carrying us. The commanded descent must be well above
+        # the "not moving" threshold, or a drone that simply tracks a slow descent in the
+        # air would look blocked. "Idle": we barely need any thrust to stay put. With a
+        # rangefinder, nothing counts above 1 m (PX4 does the same). The timer leaks
+        # instead of resetting, so bounces and sensor noise do not restart it.
         need = self.mass * (G + accel)
-        blocked = vz_sp < -0.1 and abs(vz) < 0.15 and need < 1.0 * self.weight
-        idle = vz_sp <= 0.0 and abs(vz) < 0.15 and need < 0.6 * self.weight
-        if blocked or idle:
+        self._descend_t = self._descend_t + dt if vz_sp < -2 * V_STILL else 0.0
+        near_ground = not (self.cfg.sensors.rangefinder_max_m > 0 and state.altitude > 1.0)
+        still = abs(vz) < V_STILL
+        blocked = self._descend_t > 0.5 and still and need < 0.9 * self.weight
+        idle = vz_sp <= 0.0 and still and need < 0.6 * self.weight
+        if near_ground and (blocked or idle):
             self._landed_timer += dt
         else:
             self._landed_timer = max(0.0, self._landed_timer - 2 * dt)
@@ -415,7 +433,7 @@ class FlightController:
                 self.ground_contact = False
                 self._landed_timer = 0.0
                 self.auto = None
-                self.disarm("tipping over on touchdown")
+                self.disarm(TIP_OVER)
                 return 0.0, True
         if self._landed_timer > 0.7:
             self.landed = True
@@ -440,10 +458,16 @@ class FlightController:
     def _guided_setpoint(self, state) -> VelocitySetpoint:
         sp = self.guided_sp
         if state.time - sp.time > GUIDED_TIMEOUT_S:
+            # Companion computer silent: stop and hold altitude (PX4 / ArduPilot failsafe
+            # behaviour), instead of drifting on a zero climb rate.
             if not self._guided_timed_out:
                 self._guided_timed_out = True
+                self.z_target = state.position[2]
                 self.say("guided: no setpoints, holding position")
-            return VelocitySetpoint(time=state.time)
+            lim = self.limits
+            vz = self.gains.z_kp * (self.z_target - state.position[2])
+            vz = clamp(float(vz), -lim.max_descent_mps, lim.max_climb_mps)
+            return VelocitySetpoint(vz=vz, time=state.time)
         return sp
 
     def _velocity_to_tilt(self, state, sp: VelocitySetpoint, dt: float, active: bool):
@@ -452,7 +476,7 @@ class FlightController:
         max_tilt = math.radians(self.limits.max_angle_deg)
         err = np.array([sp.vx, sp.vy]) - state.velocity[:2]
         if active:  # the integrator learns the wind; capped at ~0.35 g
-            self.vel_i = np.clip(self.vel_i + err * dt, -3.5 / g.vel_ki, 3.5 / g.vel_ki)
+            self.vel_i = clip(self.vel_i + err * dt, -3.5 / g.vel_ki, 3.5 / g.vel_ki)
         accel = g.vel_kp * err + g.vel_ki * self.vel_i
         a_max = G * math.tan(max_tilt)
         norm = float(np.linalg.norm(accel))
@@ -473,15 +497,15 @@ class FlightController:
         if q_err[0] < 0:
             q_err = -q_err
         rate_sp = g.angle_kp * 2.0 * q_err[1:]
-        rate_sp[:2] = np.clip(rate_sp[:2], -g.max_rate, g.max_rate)
+        rate_sp[:2] = clip(rate_sp[:2], -g.max_rate, g.max_rate)
         rate_sp[2] += yaw_rate_sp
 
         omega = state.angular_velocity
         err = rate_sp - omega
         if integrate:
-            self.rate_i = np.clip(self.rate_i + err * dt, -0.3, 0.3)
+            self.rate_i = clip(self.rate_i + err * dt, -0.3, 0.3)
         kp = np.array([g.rate_kp, g.rate_kp, g.yaw_kp])
         ki = np.array([g.rate_ki, g.rate_ki, g.yaw_ki])
         alpha = kp * err + ki * self.rate_i
-        torque = self.inertia * alpha + np.cross(omega, self.inertia * omega)
+        torque = self.inertia * alpha + cross3(omega, self.inertia * omega)
         return torque, rate_sp

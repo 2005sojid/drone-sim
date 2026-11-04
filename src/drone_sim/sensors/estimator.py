@@ -28,12 +28,15 @@ from drone_sim.physics.world import DroneState
 class _GaussMarkov:
     """Correlated noise with standard deviation ``sigma`` and correlation time ``tau``."""
 
-    def __init__(self, sigma: float, tau: float, size: int, rng: np.random.Generator):
-        self.sigma, self.tau, self.rng = sigma, tau, rng
-        self.value = rng.standard_normal(size) * sigma if sigma > 0 else np.zeros(size)
+    def __init__(self, sigma, tau: float, size: int, rng: np.random.Generator):
+        """``sigma``: one value for all axes, or one per axis."""
+        self.sigma = np.broadcast_to(np.asarray(sigma, dtype=float), (size,)).copy()
+        self.tau, self.rng = tau, rng
+        self.active = bool(np.any(self.sigma > 0))
+        self.value = rng.standard_normal(size) * self.sigma if self.active else np.zeros(size)
 
     def step(self, dt: float) -> np.ndarray:
-        if self.sigma <= 0:
+        if not self.active:
             return self.value
         a = math.exp(-dt / self.tau)
         self.value = a * self.value + math.sqrt(1 - a * a) * self.sigma * self.rng.standard_normal(
@@ -93,8 +96,9 @@ class StateEstimator:
         self.ideal = ideal
         self.rng = np.random.default_rng(seed)
         r = self.rng
-        self._att = _GaussMarkov(math.radians(cfg.attitude_noise_deg), 20.0, 3, r)
-        self._att.value[2] *= 3.0  # heading (compass) is worse than tilt
+        # Heading (magnetometer) is much worse than tilt (gravity), on every axis's own scale.
+        tilt, heading = math.radians(cfg.attitude_noise_deg), math.radians(cfg.heading_noise_deg)
+        self._att = _GaussMarkov([tilt, tilt, heading], 20.0, 3, r)
         self._baro = _GaussMarkov(cfg.baro_noise_m, 15.0, 1, r)
         self._vz = _GaussMarkov(0.04, 1.0, 1, r)
         self._gps_pos = _GaussMarkov(cfg.gps_pos_noise_m, 30.0, 2, r)
@@ -120,7 +124,8 @@ class StateEstimator:
 
         # Attitude: true rotation perturbed by a small, slowly wandering error.
         att_err = self._att.step(dt) if dt else self._att.value
-        rot = _small_rotation(att_err) @ truth.rotation
+        rot_err = _small_rotation(att_err)
+        rot = rot_err @ truth.rotation
         quat = _matrix_to_quat(rot)
         w, x, y, z = quat
         euler = np.array(
@@ -142,7 +147,7 @@ class StateEstimator:
         if c.velocity_source == "gps":
             vel_xy, pos_xy = self._gps(truth, dt)
         else:
-            vel_xy, pos_xy = self._flow(truth, dt)
+            vel_xy, pos_xy = self._flow(truth, rot_err, dt)
 
         position = np.array([pos_xy[0], pos_xy[1], truth.position[2] + alt_err])
         velocity = np.array([vel_xy[0], vel_xy[1], vz])
@@ -165,11 +170,18 @@ class StateEstimator:
         vel_err = self._gps_vel.step(dt) if dt else self._gps_vel.value
         return truth.velocity[:2] + vel_err, truth.position[:2] + pos_err
 
-    def _flow(self, truth: DroneState, dt: float) -> tuple[np.ndarray, np.ndarray]:
+    def _flow(self, truth: DroneState, rot_err: np.ndarray, dt: float):
         c = self.cfg
-        height = max(truth.altitude, 0.05)
-        # Above the rangefinder's range the flow cannot be scaled: velocity becomes unreliable.
-        sigma = 0.01 + c.flow_noise_per_m * height if self._rangefinder_ok(truth.altitude) else 0.5
-        vel_err = (self._flow_vel.step(dt) if dt else self._flow_vel.value) * sigma
-        self._flow_drift += vel_err * dt  # position is integrated velocity: it drifts
-        return truth.velocity[:2] + vel_err, truth.position[:2] + self._flow_drift
+        height = truth.altitude
+        if not self._rangefinder_ok(height):
+            sigma = 0.5  # above the rangefinder's range the flow cannot be scaled
+        elif height < c.flow_min_m:
+            sigma = 0.15  # closer than the lens can focus (PMW3901: ~8 cm)
+        else:
+            sigma = 0.02 + c.flow_noise_per_m * height
+        # Flow measures velocity in the body frame; the FC turns it into world axes with
+        # its *estimated* attitude, so the heading error rotates the velocity too.
+        vel = (rot_err @ truth.velocity)[:2]
+        vel_xy = vel + (self._flow_vel.step(dt) if dt else self._flow_vel.value) * sigma
+        self._flow_drift += (vel_xy - truth.velocity[:2]) * dt  # integrated: it drifts
+        return vel_xy, truth.position[:2] + self._flow_drift

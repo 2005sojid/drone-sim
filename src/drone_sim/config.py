@@ -159,7 +159,9 @@ class SensorsConfig:
     flow_noise_per_m: float = 0.03  # optical-flow velocity error per metre of height
     baro_noise_m: float = 0.15  # slowly wandering altitude error (1 sigma)
     rangefinder_max_m: float = 0.0  # 0 = no rangefinder
-    attitude_noise_deg: float = 0.3  # attitude estimate error (1 sigma, slow)
+    attitude_noise_deg: float = 0.3  # roll / pitch estimate error (1 sigma, slow)
+    heading_noise_deg: float = 2.0  # heading error: magnetometer outdoors (1 sigma, slow)
+    flow_min_m: float = 0.08  # optical flow is out of focus closer than this
     gyro_noise_dps: float = 0.15
 
 
@@ -171,6 +173,9 @@ class LinkConfig:
     video_latency_ms: float = 80.0  # encode + air + decode
     jitter_ms: float = 25.0
     loss: float = 0.02  # fraction of video frames lost
+    loss_burst: float = 3.0  # mean length of a run of lost frames (Wi-Fi loses in bursts)
+    stall_rate: float = 0.01  # fraction of frames held up by a stall (retries, interference)
+    stall_ms: float = 200.0  # mean extra delay of a stall; later frames queue behind it
     jpeg_quality: int = 60
     video_fps: float = 15.0
     command_latency_ms: float = 20.0
