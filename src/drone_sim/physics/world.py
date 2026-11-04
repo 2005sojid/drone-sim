@@ -14,6 +14,7 @@ import mujoco
 import numpy as np
 
 from drone_sim.config import RHO_AIR, DroneConfig
+from drone_sim.fastmath import clip
 from drone_sim.physics.airframe import Airframe
 from drone_sim.physics.battery import Battery
 from drone_sim.physics.propulsion import RotorModel, ground_effect_factor
@@ -133,7 +134,7 @@ class DroneSim:
     # ---- physics step ------------------------------------------------------------------
     def step(self, throttle: np.ndarray) -> None:
         """Advance one timestep with ESC commands ``throttle`` (4 values, 0..1)."""
-        u = np.zeros(4) if self.crashed else np.clip(np.asarray(throttle, float), 0.0, 1.0)
+        u = np.zeros(4) if self.crashed else clip(np.asarray(throttle, float), 0.0, 1.0)
         self.throttle = u
         d, dt, rot = self.data, self.dt, self.rotors
 

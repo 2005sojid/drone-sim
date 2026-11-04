@@ -5,6 +5,7 @@ from __future__ import annotations
 import numpy as np
 
 from drone_sim.config import BatteryConfig
+from drone_sim.fastmath import clamp
 
 # Resting LiPo cell voltage vs state of charge. Typical curve, good enough for flight-time
 # estimates; real packs differ by a few percent.
@@ -15,7 +16,7 @@ CELL_EMPTY_V = 3.5  # under-load voltage at which a pilot should land
 
 
 def cell_ocv(soc: float) -> float:
-    return float(np.interp(np.clip(soc, 0.0, 1.0), _SOC, _OCV))
+    return float(np.interp(clamp(soc, 0.0, 1.0), _SOC, _OCV))
 
 
 class Battery:

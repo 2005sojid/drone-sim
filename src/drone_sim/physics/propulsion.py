@@ -25,6 +25,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from drone_sim.config import RHO_AIR, DroneConfig
+from drone_sim.fastmath import clip
 
 TWO_PI = 2 * math.pi
 
@@ -66,7 +67,7 @@ class RotorModel:
     # ---- forward model ---------------------------------------------------------------
     def steady_omega(self, throttle: np.ndarray | float, voltage: float) -> np.ndarray:
         """Rotor speed (rad/s) the motor settles at for a given throttle and voltage."""
-        u = np.clip(np.asarray(throttle, dtype=float), 0.0, 1.0)
+        u = clip(np.asarray(throttle, dtype=float), 0.0, 1.0)
         kv, r = self.kv_rad, self.resistance
         a = self.kq
         b = 1.0 / (kv * kv * r)
@@ -85,7 +86,7 @@ class RotorModel:
         self, throttle: np.ndarray | float, voltage: float, omega: np.ndarray
     ) -> np.ndarray:
         """Motor (phase) current. Battery current is roughly ``throttle * motor current``."""
-        u = np.clip(np.asarray(throttle, dtype=float), 0.0, 1.0)
+        u = clip(np.asarray(throttle, dtype=float), 0.0, 1.0)
         return np.maximum((u * voltage - omega / self.kv_rad) / self.resistance, 0.0)
 
     def max_thrust(self, voltage: float) -> float:
@@ -98,7 +99,7 @@ class RotorModel:
         omega = np.sqrt(f / self.kt)
         current = self.drag_torque(omega) * self.kv_rad + self.no_load_current
         u = (current * self.resistance + omega / self.kv_rad) / max(voltage, 1e-3)
-        return np.clip(np.where(f > 0, u, 0.0), 0.0, 1.0)
+        return clip(np.where(f > 0, u, 0.0), 0.0, 1.0)
 
     def operating_point(self, throttle: float, voltage: float) -> dict[str, float]:
         """Steady-state numbers for one motor: handy for the calculator and for tests."""

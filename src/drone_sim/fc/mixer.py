@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from drone_sim.fastmath import clip
 from drone_sim.physics.airframe import Airframe
 from drone_sim.physics.propulsion import RotorModel
 
@@ -52,10 +53,10 @@ class Mixer:
             elif dy < -1e-12:
                 yaw_scale = min(yaw_scale, (f_min - fi) / dy)
         yaw_scale = max(yaw_scale, 0.0)
-        f = np.clip(f + yaw_scale * d_yaw, f_min, f_max)
+        f = clip(f + yaw_scale * d_yaw, f_min, f_max)
 
         throttle = self.rotors.throttle_for_thrust(f, voltage)
-        throttle = np.clip(throttle, self.idle_throttle, 1.0)
+        throttle = clip(throttle, self.idle_throttle, 1.0)
         info = {
             "thrusts": f,
             "rp_scale": rp_scale,
