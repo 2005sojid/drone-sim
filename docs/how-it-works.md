@@ -76,6 +76,19 @@ and near the end of a pack.
   flapping" drag is why a real quad drifts to a stop instead of gliding forever.
 - **Ground effect:** rotors close to the ground make more thrust
   (Cheeseman-Bennett, capped at +30 %). You can feel the cushion when landing.
+- **Drag uses airspeed, not ground speed.** That is how wind acts on the drone.
+
+### Wind
+
+[`physics/wind.py`](../src/drone_sim/physics/wind.py)
+
+- The mean wind is given at 10 m height and gets weaker near the ground following a
+  logarithmic profile (open grass, roughness 3 cm). At 2 m it is about 70 % of the 10 m
+  value.
+- Gusts are a random Gauss-Markov process with a configurable strength and a 2 s time
+  scale. Vertical gusts are weaker.
+- `--wind 5 --wind-dir 90 --gust 1.5` on `fly` and `land`. The direction is where the wind
+  comes **from**, compass-style. The HUD shows the wind at the drone.
 
 ## 5. Rigid body, contacts and crashes
 
@@ -109,21 +122,71 @@ sticks ─→ desired angle ─P→ desired rate ─PI→ angular accel ─→ t
 - **Mixer.** Inverts the allocation matrix (motor positions, spin directions,
   torque-to-thrust ratio). When a request is impossible it keeps roll/pitch first, then
   total thrust, then yaw. This is why the drone stays level at full throttle.
-- **Landing detector.** Works like ArduPilot's: we ask to descend but are not moving, or we
-  need almost no thrust. Auto-land then disarms by itself.
+- **Landing detector.** Works like ArduPilot's and PX4's: we ask to descend but are not
+  moving, or we need almost no thrust. The timer leaks instead of resetting, so a bounce
+  does not restart it. After 0.15 s comes the **ground contact** stage: the motors spool
+  down fast, the drone levels out and stops fighting for position. Without that stage a
+  drone landing with sideways speed or in wind trips over its legs. After 0.7 s it counts
+  as landed and auto-land or `GUIDED` disarms. Tilting past 35° on the ground disarms at
+  once.
 - **Arming checks.** Not crashed, roughly level, and throttle low in `ANGLE`.
+- **`GUIDED` mode** is for a companion computer, like PX4 `OFFBOARD` and ArduPilot
+  `GUIDED`. It takes world-frame velocity setpoints. Velocity error goes through a PI loop
+  (the integrator learns the wind) to acceleration, then to tilt. If setpoints stop
+  arriving for 0.5 s, the drone holds still.
 
-The FC currently reads the true state from the simulator. A sensor model (IMU noise and
-bias, barometer, GPS) and an estimator are on the roadmap.
+The FC flies on its **estimate** of the state, never on the truth (next section).
 
-## 7. Vehicle: the seam for everything else
+## 7. Sensors and state estimate
+
+[`sensors/estimator.py`](../src/drone_sim/sensors/estimator.py)
+
+A flight controller does not know where it is: it fuses an IMU, a barometer, GPS or
+optical flow in an EKF. We do not simulate raw sensors through an EKF. Instead we model
+the **errors of the fused output**, because that is what the control loops and your code
+actually see. Each error is a Gauss-Markov process (slowly wandering), sized from the
+profile's `sensors` section:
+
+| Quantity | Error model | Typical values |
+|---|---|---|
+| attitude | 0.3° wandering (yaw ×3: magnetometer) | all |
+| gyro | white noise | 0.15 °/s |
+| altitude | baro: ~0.15–0.3 m wandering; rangefinder in range: 2 cm | |
+| velocity | GPS: ~6 cm/s; optical flow: grows with height | flow 4 % of height |
+| position | GPS: ~0.5–0.8 m wandering (30 s); flow: integral of velocity error, drifts | |
+
+That is why the ESP32 micro (optical flow) drifts slowly and gets worse higher up, and why
+a GPS quad cannot land on a marker with GPS alone. `--sensors ideal` switches the errors
+off.
+
+`Vehicle.state` is the truth (scoring, drawing). `Vehicle.estimate` is what the FC
+believes (control, and your code).
+
+## 8. Companion computer: camera, compute, link
+
+[`sensors/camera.py`](../src/drone_sim/sensors/camera.py),
+[`companion/`](../src/drone_sim/companion)
+
+Everything a vision feature needs to be honest about:
+
+- **Camera.** Rendered at the profile's resolution and fps, with motion blur over the
+  exposure, lens distortion and noise.
+- **Compute.** Each profile lists benchmarks for its board (`compute.benchmarks`: ms per
+  640×480 frame for ArUco, YOLO11n…). Latency scales with pixels. While the computer is
+  busy, new frames are skipped. Its load sets its power draw, and the battery feels it.
+- **Link.** With no onboard computer, CV runs on the PC: video crosses Wi-Fi with latency,
+  jitter, loss and JPEG compression, and commands come back the same way.
+
+Details and results: [precision-landing.md](precision-landing.md).
+
+## 9. Vehicle: the seam for everything else
 
 [`vehicle.py`](../src/drone_sim/vehicle.py) wraps physics and FC behind the same verbs a
-real link has: arm, disarm, set mode, takeoff, land, sticks, state. The input devices, the
-window and the future CV features use only this. Swapping the simulation for a MAVLink or
+real link has: arm, disarm, set mode, takeoff, land, sticks, velocity setpoints, state.
+The input devices, the window and the CV features use only this. Swapping the simulation for a MAVLink or
 MSP connection later means writing one adapter, not rewriting the features.
 
-## 8. Input and window
+## 10. Input and window
 
 - [`input/`](../src/drone_sim/input) contains the keyboard, gamepad (SDL GameController),
   USB RC transmitter (raw joystick axes + a channel map) and scripted input.
