@@ -47,11 +47,29 @@ camera:
   fov_deg: 102
   resolution: [640, 360]
   power_w: 1.0
+  distortion_k1: -0.08         # wide lens: noticeable barrel distortion
+
+down_camera:                   # second CSI port of the Pi 5, used for marker landing
+  name: Raspberry Pi Camera Module 3 (down)
+  mass_g: 4
+  tilt_deg: -90
+  fov_deg: 66
+  resolution: [640, 480]
+  power_w: 0.8
+  fps: 30
+  exposure_ms: 6
+  noise_std: 2.5
+  distortion_k1: -0.02
+  pipeline_latency_ms: 35      # libcamera: readout + ISP + buffer
 
 compute:
   name: Raspberry Pi 5 + AI HAT+ (Hailo-8L)
   mass_g: 85                   # board + HAT + active cooler
-  power_w: 9.0
+  power_w: 9.0                 # under CV load
+  idle_power_w: 3.5
+  benchmarks:                  # ms per 640x480 frame; replace with your own measurements
+    aruco_vga_ms: 8.0          # OpenCV ArUco on one Cortex-A76 core
+    yolo11n_640_ms: 30.0       # Hailo-8L, incl. pre/post-processing on the Pi
 
 components:
   - { name: FC + 4-in-1 ESC stack (F405), mass_g: 25, power_w: 1.0 }
@@ -59,6 +77,12 @@ components:
   - { name: GPS M10, mass_g: 10, power_w: 0.3 }
   - { name: 5V 5A BEC for the Pi, mass_g: 10 }
   - { name: wiring + mounts + straps, mass_g: 25 }
+
+sensors:
+  velocity_source: gps         # u-blox M10
+  gps_pos_noise_m: 0.8
+  gps_vel_noise_mps: 0.06
+  baro_noise_m: 0.2            # small baro on an F405 stack, disturbed by prop wash
 
 fc:
   max_angle_deg: 35

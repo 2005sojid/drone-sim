@@ -17,7 +17,8 @@ from drone_sim.config import RHO_AIR, DroneConfig
 from drone_sim.physics.airframe import Airframe
 from drone_sim.physics.battery import Battery
 from drone_sim.physics.propulsion import RotorModel, ground_effect_factor
-from drone_sim.physics.scene import DRONE_BODY, build_mjcf
+from drone_sim.physics.scene import DRONE_BODY, build_mjcf, scene_assets
+from drone_sim.physics.wind import Wind, WindConfig
 
 CRASH_SPEED_MPS = 3.5  # hitting anything faster than this breaks props
 FLIP_TIME_S = 0.5  # lying upside down this long counts as a crash
@@ -47,6 +48,7 @@ class DroneState:
     in_contact: bool
     crashed: bool
     crash_reason: str = ""
+    wind: np.ndarray = field(default_factory=lambda: np.zeros(3))  # air velocity at the drone
     extras: dict = field(default_factory=dict)
 
     @property
@@ -72,12 +74,21 @@ def quat_to_euler(q: np.ndarray) -> np.ndarray:
 
 
 class DroneSim:
-    def __init__(self, cfg: DroneConfig, timestep: float = 0.002) -> None:
+    def __init__(
+        self,
+        cfg: DroneConfig,
+        timestep: float = 0.002,
+        wind: WindConfig | None = None,
+        seed: int = 0,
+    ) -> None:
         self.cfg = cfg
         self.dt = timestep
         self.airframe = Airframe.from_config(cfg)
         self.rotors = RotorModel.from_config(cfg)
-        self.model = mujoco.MjModel.from_xml_string(build_mjcf(cfg, timestep))
+        self.model = mujoco.MjModel.from_xml_string(build_mjcf(cfg, timestep), scene_assets())
+        self.wind = Wind(wind, seed=seed + 1)
+        # Electronics draw. The Vehicle updates it from the onboard computer's actual load.
+        self.avionics_power_w = cfg.avionics_power_w
         self.data = mujoco.MjData(self.model)
         self.body_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, DRONE_BODY)
         self.drone_geoms = {
@@ -112,6 +123,8 @@ class DroneSim:
         self._flipped_for = 0.0
         self._prev_speed = 0.0
         self._in_contact = self._touching()
+        self.wind.gust[:] = 0.0
+        self._air = np.zeros(3)
 
     @property
     def time(self) -> float:
@@ -141,7 +154,7 @@ class DroneSim:
 
         motor_current = rot.current(u, voltage, self.omega)
         battery_current = float(np.sum(u * motor_current))
-        battery_current += self.cfg.avionics_power_w / max(voltage, 1e-3)
+        battery_current += self.avionics_power_w / max(voltage, 1e-3)
         self.battery.step(battery_current, dt)
 
         # Body-frame wrench.
@@ -155,7 +168,10 @@ class DroneSim:
             ]
         )
         vel_w = self._linear_velocity_world()
-        v_b = R.T @ vel_w
+        # Drag depends on airspeed, not ground speed: in wind a hovering drone feels drag.
+        self.wind.step(dt)
+        self._air = self.wind.velocity(pos[2] - self.airframe.rest_height)
+        v_b = R.T @ (vel_w - self._air)
         drag_b = -0.5 * RHO_AIR * self._cda * v_b * np.abs(v_b)
         drag_b[:2] -= self._rotor_drag * total * v_b[:2]
         force_b = np.array([0.0, 0.0, total]) + drag_b
@@ -239,4 +255,5 @@ class DroneSim:
             in_contact=self._in_contact,
             crashed=self.crashed,
             crash_reason=self.crash_reason,
+            wind=self._air.copy(),
         )

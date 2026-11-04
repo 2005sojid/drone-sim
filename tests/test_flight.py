@@ -11,8 +11,8 @@ from drone_sim.vehicle import Vehicle
 CENTER = Sticks(throttle=0.5)
 
 
-def airborne(profile: str, altitude: float = 3.0) -> Vehicle:
-    v = Vehicle(profile)
+def airborne(profile: str, altitude: float = 3.0, **kw) -> Vehicle:
+    v = Vehicle(profile, **({"sensors": "ideal"} | kw))
     v.set_sticks(CENTER)
     v.takeoff(altitude)
     v.run(altitude / v.cfg.fc.max_climb_mps * 2 + 4)
@@ -20,7 +20,7 @@ def airborne(profile: str, altitude: float = 3.0) -> Vehicle:
 
 
 def test_rests_on_the_ground(profile_name):
-    v = Vehicle(profile_name)
+    v = Vehicle(profile_name, sensors="ideal")
     v.run(2.0)
     st = v.state
     assert st.in_contact
@@ -114,7 +114,7 @@ def test_falling_from_height_is_a_crash(profile_name):
 
 
 def test_arming_checks():
-    v = Vehicle("quad5_pi5_hailo")
+    v = Vehicle("quad5_pi5_hailo", sensors="ideal")
     v.set_mode(FlightMode.ANGLE)
     v.set_sticks(Sticks(throttle=0.8))
     assert not v.arm()
@@ -124,7 +124,7 @@ def test_arming_checks():
 
 
 def test_angle_mode_auto_disarm_on_ground():
-    v = Vehicle("quad5_pi5_hailo")
+    v = Vehicle("quad5_pi5_hailo", sensors="ideal")
     v.set_mode(FlightMode.ANGLE)
     v.set_sticks(Sticks(throttle=0.0))
     v.arm()
@@ -144,7 +144,7 @@ def test_battery_drains_in_flight():
 def test_demo_route_flies_clean(profile_name):
     from drone_sim.input import Command, FlightContext, demo_flight
 
-    v = Vehicle(profile_name)
+    v = Vehicle(profile_name, sensors="ideal")
     script = demo_flight(v.cfg.fc.max_yaw_rate_dps)
     actions = {Command.TAKEOFF: v.takeoff, Command.LAND: v.land}
     dt = 1 / 60

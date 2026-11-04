@@ -35,19 +35,40 @@ battery:
   c_rating: 25
   mass_g: 9
 
-camera:
-  name: OV2640 on ESP32-S3 (Wi-Fi stream)
+camera:                        # the ESP32-S3 has one camera port: mounted looking down
+  name: OV2640 on ESP32-S3 (down, Wi-Fi stream)
   mass_g: 3
-  tilt_deg: 0
+  tilt_deg: -90
   fov_deg: 66
   resolution: [320, 240]
   power_w: 0.4
+  fps: 15
+  exposure_ms: 15              # small cheap sensor needs long exposure: more blur
+  noise_std: 4.0
+  distortion_k1: -0.05
+  pipeline_latency_ms: 40
 
 compute: null                  # no onboard CV, see header
 
 components:
   - { name: ESP32-S3 board + IMU + MOSFETs, mass_g: 4, power_w: 0.6 }
+  - { name: flow deck (PMW3901 + VL53L1X), mass_g: 2, power_w: 0.3 }
   - { name: wiring, mass_g: 1.5 }
+
+sensors:
+  velocity_source: flow        # no GPS: optical flow + time-of-flight rangefinder
+  rangefinder_max_m: 4
+  flow_noise_per_m: 0.04
+  baro_noise_m: 0.3
+
+link:                          # video to the PC and commands back over Wi-Fi
+  type: wifi
+  video_latency_ms: 90
+  jitter_ms: 30
+  loss: 0.04
+  jpeg_quality: 50
+  video_fps: 15
+  command_latency_ms: 20
 
 fc:
   max_angle_deg: 30

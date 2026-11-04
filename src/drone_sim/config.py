@@ -110,9 +110,22 @@ class BatteryConfig:
 
 @dataclass(frozen=True)
 class ComputeConfig:
+    """An onboard (or ground) computer that runs perception.
+
+    ``benchmarks`` are milliseconds for one workload on one VGA (640x480) frame, measured on
+    the real board. Latency scales with pixel count. Replace them with your own numbers
+    once you have the hardware: the simulator then runs at its real speed.
+    """
+
     name: str
     mass_g: float
-    power_w: float
+    power_w: float  # under full CV load
+    idle_power_w: float | None = None
+    benchmarks: dict[str, float] = field(default_factory=dict)
+
+    @property
+    def idle_w(self) -> float:
+        return self.power_w * 0.4 if self.idle_power_w is None else self.idle_power_w
 
 
 @dataclass(frozen=True)
@@ -123,12 +136,54 @@ class CameraConfig:
     fov_deg: float  # horizontal field of view
     resolution: tuple[int, int]  # width, height
     power_w: float = 0.0
+    fps: float = 30.0
+    exposure_ms: float = 8.0  # longer exposure = more motion blur
+    noise_std: float = 2.0  # sensor noise, in 0..255 grey levels
+    distortion_k1: float = 0.0  # radial lens distortion (negative = barrel, wide lenses)
+    pipeline_latency_ms: float = 30.0  # sensor readout + ISP + driver, glass to memory
 
     @property
     def vertical_fov_deg(self) -> float:
         w, h = self.resolution
         half = math.radians(self.fov_deg) / 2
         return math.degrees(2 * math.atan(math.tan(half) * h / w))
+
+
+@dataclass(frozen=True)
+class SensorsConfig:
+    """How well the flight controller knows where it is. Defaults: GPS + barometer."""
+
+    velocity_source: str = "gps"  # "gps" (outdoors) or "flow" (optical flow + rangefinder)
+    gps_pos_noise_m: float = 0.7  # slowly wandering position error (1 sigma)
+    gps_vel_noise_mps: float = 0.06
+    flow_noise_per_m: float = 0.03  # optical-flow velocity error per metre of height
+    baro_noise_m: float = 0.15  # slowly wandering altitude error (1 sigma)
+    rangefinder_max_m: float = 0.0  # 0 = no rangefinder
+    attitude_noise_deg: float = 0.3  # attitude estimate error (1 sigma, slow)
+    gyro_noise_dps: float = 0.15
+
+
+@dataclass(frozen=True)
+class LinkConfig:
+    """Radio link between the drone and a ground station (used when CV runs on the ground)."""
+
+    type: str = "wifi"
+    video_latency_ms: float = 80.0  # encode + air + decode
+    jitter_ms: float = 25.0
+    loss: float = 0.02  # fraction of video frames lost
+    jpeg_quality: int = 60
+    video_fps: float = 15.0
+    command_latency_ms: float = 20.0
+    fc_latency_ms: float = 5.0  # companion computer <-> FC over UART (onboard CV)
+
+
+GROUND_STATION = ComputeConfig(
+    name="ground PC (desktop CPU + GPU)",
+    mass_g=0.0,
+    power_w=0.0,
+    idle_power_w=0.0,
+    benchmarks={"aruco_vga_ms": 2.0, "yolo11n_640_ms": 4.0},
+)
 
 
 @dataclass(frozen=True)
@@ -165,6 +220,10 @@ class DroneConfig:
     compute: ComputeConfig | None
     components: tuple[ComponentConfig, ...]
     fc: FlightControllerConfig
+    down_camera: CameraConfig | None = None
+    sensors: SensorsConfig = field(default_factory=SensorsConfig)
+    link: LinkConfig = field(default_factory=LinkConfig)
+    ground_station: ComputeConfig = GROUND_STATION
     source: Path | None = None
 
     motor_count: int = 4
@@ -179,6 +238,8 @@ class DroneConfig:
             ("battery", self.battery.mass_g),
             (f"camera ({self.camera.name})", self.camera.mass_g),
         ]
+        if self.down_camera is not None:
+            items.append((f"down camera ({self.down_camera.name})", self.down_camera.mass_g))
         if self.compute is not None:
             items.append((f"compute ({self.compute.name})", self.compute.mass_g))
         items.extend((c.name, c.mass_g) for c in self.components)
@@ -191,10 +252,34 @@ class DroneConfig:
     @property
     def avionics_power_w(self) -> float:
         """Everything that is not a motor: compute, camera, FC, receiver, VTX..."""
-        total = self.camera.power_w + sum(c.power_w for c in self.components)
+        total = self.base_avionics_power_w
         if self.compute is not None:
             total += self.compute.power_w
         return total
+
+    @property
+    def base_avionics_power_w(self) -> float:
+        """Avionics without the onboard computer (whose draw depends on its load)."""
+        total = self.camera.power_w + sum(c.power_w for c in self.components)
+        if self.down_camera is not None:
+            total += self.down_camera.power_w
+        return total
+
+    @property
+    def cv_compute(self) -> ComputeConfig:
+        """Where perception runs: the onboard computer, or the ground station over the link."""
+        return self.compute if self.compute is not None else self.ground_station
+
+    @property
+    def cv_onboard(self) -> bool:
+        return self.compute is not None
+
+    @property
+    def landing_camera(self) -> CameraConfig | None:
+        """Downward camera for marker landing: a dedicated one or a down-tilted main camera."""
+        if self.down_camera is not None:
+            return self.down_camera
+        return self.camera if self.camera.tilt_deg <= -60 else None
 
 
 # ---- parsing --------------------------------------------------------------------------
@@ -250,13 +335,30 @@ def parse_profile(raw: dict[str, Any], source: Path | None = None) -> DroneConfi
     battery = _build(BatteryConfig, _section(raw, "battery", where), f"{where} [battery]")
     _positive(f"{where} [battery]", cells=battery.cells, capacity_mah=battery.capacity_mah)
 
-    cam_raw = dict(_section(raw, "camera", where))
-    cam_raw["resolution"] = tuple(cam_raw.get("resolution", (640, 480)))
-    camera = _build(CameraConfig, cam_raw, f"{where} [camera]")
+    def camera_from(key: str) -> CameraConfig:
+        cam_raw = dict(_section(raw, key, where))
+        cam_raw["resolution"] = tuple(cam_raw.get("resolution", (640, 480)))
+        cam = _build(CameraConfig, cam_raw, f"{where} [{key}]")
+        _positive(f"{where} [{key}]", fov_deg=cam.fov_deg, fps=cam.fps)
+        return cam
+
+    camera = camera_from("camera")
+    down_camera = camera_from("down_camera") if raw.get("down_camera") is not None else None
 
     compute = None
     if raw.get("compute") is not None:
         compute = _build(ComputeConfig, _section(raw, "compute", where), f"{where} [compute]")
+    ground = GROUND_STATION
+    if raw.get("ground_station") is not None:
+        ground = _build(
+            ComputeConfig, _section(raw, "ground_station", where), f"{where} [ground_station]"
+        )
+    sensors = _build(SensorsConfig, raw.get("sensors", {}) or {}, f"{where} [sensors]")
+    if sensors.velocity_source not in ("gps", "flow"):
+        raise ConfigError(f"{where} [sensors]: velocity_source must be 'gps' or 'flow'")
+    if sensors.velocity_source == "flow" and sensors.rangefinder_max_m <= 0:
+        raise ConfigError(f"{where} [sensors]: optical flow needs a rangefinder_max_m > 0")
+    link = _build(LinkConfig, raw.get("link", {}) or {}, f"{where} [link]")
 
     components = tuple(
         _build(ComponentConfig, c, f"{where} [components]") for c in raw.get("components", []) or []
@@ -274,6 +376,10 @@ def parse_profile(raw: dict[str, Any], source: Path | None = None) -> DroneConfi
         compute=compute,
         components=components,
         fc=fc,
+        down_camera=down_camera,
+        sensors=sensors,
+        link=link,
+        ground_station=ground,
         source=source,
     )
 

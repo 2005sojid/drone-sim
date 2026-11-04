@@ -1,0 +1,175 @@
+"""What the flight controller believes, as opposed to what is true.
+
+A real FC never knows its exact state: it fuses an IMU, a barometer, GPS or optical flow in
+an EKF. Rather than simulating every raw sensor and a full EKF, we model the *errors of the
+fused estimate*, which is what actually affects flight. Each error is a Gauss-Markov
+process (random, but correlated in time, like a real drifting estimate):
+
+* attitude: a fraction of a degree, slowly wandering (makes a drone in ANGLE mode drift);
+* gyro: white noise on the measured rotation rate;
+* altitude: barometer wander of ~0.1-0.3 m, or centimetres under a rangefinder;
+* horizontal velocity: GPS (EKF-fused, a few cm/s) or optical flow (error grows with height);
+* horizontal position: GPS wander of ~0.5-1 m, or dead-reckoning drift with optical flow.
+
+``ideal=True`` turns all of this off (handy for testing control logic).
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import math
+
+import numpy as np
+
+from drone_sim.config import SensorsConfig
+from drone_sim.physics.world import DroneState
+
+
+class _GaussMarkov:
+    """Correlated noise with standard deviation ``sigma`` and correlation time ``tau``."""
+
+    def __init__(self, sigma: float, tau: float, size: int, rng: np.random.Generator):
+        self.sigma, self.tau, self.rng = sigma, tau, rng
+        self.value = rng.standard_normal(size) * sigma if sigma > 0 else np.zeros(size)
+
+    def step(self, dt: float) -> np.ndarray:
+        if self.sigma <= 0:
+            return self.value
+        a = math.exp(-dt / self.tau)
+        self.value = a * self.value + math.sqrt(1 - a * a) * self.sigma * self.rng.standard_normal(
+            self.value.shape
+        )
+        return self.value
+
+
+def _small_rotation(rotvec: np.ndarray) -> np.ndarray:
+    """Rotation matrix for a small rotation vector (Rodrigues)."""
+    angle = float(np.linalg.norm(rotvec))
+    if angle < 1e-12:
+        return np.eye(3)
+    k = rotvec / angle
+    kx = np.array([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]])
+    return np.eye(3) + math.sin(angle) * kx + (1 - math.cos(angle)) * kx @ kx
+
+
+def _matrix_to_quat(r: np.ndarray) -> np.ndarray:
+    tr = np.trace(r)
+    if tr > 0:
+        s = math.sqrt(tr + 1.0) * 2
+        q = [0.25 * s, (r[2, 1] - r[1, 2]) / s, (r[0, 2] - r[2, 0]) / s, (r[1, 0] - r[0, 1]) / s]
+    else:
+        i = int(np.argmax(np.diag(r)))
+        if i == 0:
+            s = math.sqrt(1.0 + r[0, 0] - r[1, 1] - r[2, 2]) * 2
+            q = [
+                (r[2, 1] - r[1, 2]) / s,
+                0.25 * s,
+                (r[0, 1] + r[1, 0]) / s,
+                (r[0, 2] + r[2, 0]) / s,
+            ]
+        elif i == 1:
+            s = math.sqrt(1.0 + r[1, 1] - r[0, 0] - r[2, 2]) * 2
+            q = [
+                (r[0, 2] - r[2, 0]) / s,
+                (r[0, 1] + r[1, 0]) / s,
+                0.25 * s,
+                (r[1, 2] + r[2, 1]) / s,
+            ]
+        else:
+            s = math.sqrt(1.0 + r[2, 2] - r[0, 0] - r[1, 1]) * 2
+            q = [
+                (r[1, 0] - r[0, 1]) / s,
+                (r[0, 2] + r[2, 0]) / s,
+                (r[1, 2] + r[2, 1]) / s,
+                0.25 * s,
+            ]
+    q = np.array(q)
+    return q / np.linalg.norm(q)
+
+
+class StateEstimator:
+    def __init__(self, cfg: SensorsConfig, seed: int = 0, ideal: bool = False) -> None:
+        self.cfg = cfg
+        self.ideal = ideal
+        self.rng = np.random.default_rng(seed)
+        r = self.rng
+        self._att = _GaussMarkov(math.radians(cfg.attitude_noise_deg), 20.0, 3, r)
+        self._att.value[2] *= 3.0  # heading (compass) is worse than tilt
+        self._baro = _GaussMarkov(cfg.baro_noise_m, 15.0, 1, r)
+        self._vz = _GaussMarkov(0.04, 1.0, 1, r)
+        self._gps_pos = _GaussMarkov(cfg.gps_pos_noise_m, 30.0, 2, r)
+        self._gps_vel = _GaussMarkov(cfg.gps_vel_noise_mps, 1.5, 2, r)
+        self._flow_vel = _GaussMarkov(1.0, 0.5, 2, r)  # scaled by height below
+        self._flow_drift = np.zeros(2)
+        self._last_t: float | None = None
+
+    @property
+    def velocity_source(self) -> str:
+        return self.cfg.velocity_source
+
+    def _rangefinder_ok(self, altitude: float) -> bool:
+        return self.cfg.rangefinder_max_m > 0.0 and altitude < self.cfg.rangefinder_max_m
+
+    def estimate(self, truth: DroneState) -> DroneState:
+        if self.ideal:
+            return truth
+        t = truth.time
+        dt = 0.0 if self._last_t is None else max(t - self._last_t, 0.0)
+        self._last_t = t
+        c = self.cfg
+
+        # Attitude: true rotation perturbed by a small, slowly wandering error.
+        att_err = self._att.step(dt) if dt else self._att.value
+        rot = _small_rotation(att_err) @ truth.rotation
+        quat = _matrix_to_quat(rot)
+        w, x, y, z = quat
+        euler = np.array(
+            [
+                math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y)),
+                math.asin(max(-1.0, min(1.0, 2 * (w * y - z * x)))),
+                math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z)),
+            ]
+        )
+        gyro = truth.angular_velocity + self.rng.standard_normal(3) * math.radians(c.gyro_noise_dps)
+
+        # Vertical: rangefinder close to the ground, barometer above it.
+        alt_err = float(self._baro.step(dt)[0]) if dt else float(self._baro.value[0])
+        if self._rangefinder_ok(truth.altitude):
+            alt_err = 0.02 * self.rng.standard_normal()
+        vz = truth.velocity[2] + float(self._vz.step(dt)[0] if dt else self._vz.value[0])
+
+        # Horizontal velocity and position.
+        if c.velocity_source == "gps":
+            vel_xy, pos_xy = self._gps(truth, dt)
+        else:
+            vel_xy, pos_xy = self._flow(truth, dt)
+
+        position = np.array([pos_xy[0], pos_xy[1], truth.position[2] + alt_err])
+        velocity = np.array([vel_xy[0], vel_xy[1], vz])
+        return dataclasses.replace(
+            truth,
+            position=position,
+            velocity=velocity,
+            velocity_body=rot.T @ velocity,
+            quaternion=quat,
+            rotation=rot,
+            euler=euler,
+            angular_velocity=gyro,
+            altitude=truth.altitude + alt_err,
+        )
+
+    def _gps(self, truth: DroneState, dt: float) -> tuple[np.ndarray, np.ndarray]:
+        # The EKF fuses delayed 10 Hz GPS fixes with the IMU, so its output is not late:
+        # what is left is a slowly wandering position error and a small velocity error.
+        pos_err = self._gps_pos.step(dt) if dt else self._gps_pos.value
+        vel_err = self._gps_vel.step(dt) if dt else self._gps_vel.value
+        return truth.velocity[:2] + vel_err, truth.position[:2] + pos_err
+
+    def _flow(self, truth: DroneState, dt: float) -> tuple[np.ndarray, np.ndarray]:
+        c = self.cfg
+        height = max(truth.altitude, 0.05)
+        # Above the rangefinder's range the flow cannot be scaled: velocity becomes unreliable.
+        sigma = 0.01 + c.flow_noise_per_m * height if self._rangefinder_ok(truth.altitude) else 0.5
+        vel_err = (self._flow_vel.step(dt) if dt else self._flow_vel.value) * sigma
+        self._flow_drift += vel_err * dt  # position is integrated velocity: it drifts
+        return truth.velocity[:2] + vel_err, truth.position[:2] + self._flow_drift

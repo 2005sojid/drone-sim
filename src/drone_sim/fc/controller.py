@@ -13,6 +13,8 @@ ANGLE     the sticks set the tilt angle, the throttle stick sets thrust directly
           you manage height yourself, like in ArduPilot's Stabilize mode.
 ALT_HOLD  like ANGLE, but the throttle stick sets climb/descent speed and the drone
           holds its height when the stick is centred. Easiest mode for a beginner.
+GUIDED    a companion computer sends velocity setpoints (like PX4 OFFBOARD or ArduPilot
+          GUIDED). If they stop arriving for 0.5 s the drone holds still.
 
 Gains are derived from the airframe (motor time constant), so any reasonable profile flies
 without hand tuning. A real flight controller would need tuning; the derived values are a
@@ -40,6 +42,22 @@ THROTTLE_DEADBAND = 0.10  # around centre stick in ALT_HOLD
 class FlightMode(StrEnum):
     ANGLE = "ANGLE"
     ALT_HOLD = "ALT_HOLD"
+    GUIDED = "GUIDED"
+
+
+PILOT_MODES = (FlightMode.ANGLE, FlightMode.ALT_HOLD)
+GUIDED_TIMEOUT_S = 0.5
+
+
+@dataclass
+class VelocitySetpoint:
+    """Velocity command from a companion computer, world frame (x, y horizontal, z up)."""
+
+    vx: float = 0.0
+    vy: float = 0.0
+    vz: float = 0.0
+    yaw_rate: float = 0.0  # rad/s, positive = counter-clockwise seen from above
+    time: float = 0.0
 
 
 @dataclass
@@ -70,6 +88,8 @@ class Gains:
     vz_kp: float
     vz_ki: float
     z_kp: float
+    vel_kp: float
+    vel_ki: float
     max_rate: float  # rad/s, roll/pitch rate limit in self-levelling modes
 
     @classmethod
@@ -77,15 +97,19 @@ class Gains:
         tau = cfg.motor.time_constant
         rate_kp = 0.35 / tau  # damping ratio ~0.85 against the motor lag
         omega_n = math.sqrt(rate_kp / tau)
+        angle_kp = rate_kp / 2.5
+        vel_kp = min(1.8, angle_kp / 3.0)  # velocity loop well below the attitude loop
         gains = cls(
             rate_kp=rate_kp,
             rate_ki=rate_kp * 0.1 * omega_n,
             yaw_kp=rate_kp * 0.6,
             yaw_ki=rate_kp * 0.6 * 0.05 * omega_n,
-            angle_kp=rate_kp / 2.5,
+            angle_kp=angle_kp,
             vz_kp=4.0,
             vz_ki=2.0,
             z_kp=1.5,
+            vel_kp=vel_kp,
+            vel_ki=vel_kp * 0.4,
             max_rate=math.radians(360.0),
         )
         for key, value in cfg.fc.gains.items():
@@ -157,7 +181,11 @@ class FlightController:
         self.home_z = 0.0
         self.collective = 0.0
         self.vz_setpoint = 0.0
+        self.vel_i = np.zeros(2)
+        self.guided_sp = VelocitySetpoint()
+        self._guided_timed_out = False
         self._landed_timer = 0.0
+        self.ground_contact = False
         self._disarm_timer = 0.0
         self._now = 0.0
         self.telemetry: dict = {}
@@ -203,7 +231,11 @@ class FlightController:
     def set_mode(self, mode: FlightMode, state: DroneState) -> None:
         if mode is self.mode:
             return
-        if mode is FlightMode.ALT_HOLD:
+        if mode is FlightMode.GUIDED:
+            self.vel_i[:] = 0.0
+            self.guided_sp = VelocitySetpoint(time=state.time)
+            self._guided_timed_out = False
+        if mode in (FlightMode.ALT_HOLD, FlightMode.GUIDED):
             self.z_target = state.position[2]
             # Bumpless transfer: start the climb-rate integrator at the current thrust.
             tilt = max(state.rotation[2, 2], 0.5)
@@ -213,6 +245,13 @@ class FlightController:
             self.auto = None
         self.mode = mode
         self.say(f"mode {mode.value}")
+
+    def set_velocity(self, sp: VelocitySetpoint) -> None:
+        """Companion-computer command; only acted on in GUIDED mode."""
+        self.guided_sp = sp
+        if self._guided_timed_out:
+            self._guided_timed_out = False
+            self.say("guided setpoints resumed")
 
     def takeoff(self, state: DroneState, sticks: Sticks, altitude: float | None = None) -> None:
         if self.mode is not FlightMode.ALT_HOLD:
@@ -249,10 +288,20 @@ class FlightController:
         _, f_max = self.mixer.thrust_limits(voltage)
         max_collective = 4 * f_max
 
+        roll_sp, pitch_sp, yaw_rate_sp = self._stick_attitude(sticks)
         if self.mode is FlightMode.ANGLE:
             collective, spool = self._angle_throttle(state, sticks, max_collective, dt)
-        else:
+        elif self.mode is FlightMode.ALT_HOLD:
             collective, spool = self._alt_hold(state, sticks, max_collective, dt)
+        else:
+            sp = self._guided_setpoint(state)
+            collective, spool = self._vertical(state, sp.vz, max_collective, dt, guided=True)
+            roll_sp, pitch_sp = self._velocity_to_tilt(
+                state, sp, dt, active=not (spool or self.ground_contact)
+            )
+            if self.ground_contact:
+                roll_sp = pitch_sp = 0.0
+            yaw_rate_sp = sp.yaw_rate
         if not self.armed:  # auto-disarm happened inside
             return np.zeros(4)
 
@@ -264,7 +313,7 @@ class FlightController:
             return np.full(4, self.limits.idle_throttle)
 
         torque, rate_sp = self._attitude(
-            state, sticks, dt, integrate=collective > 0.4 * self.weight
+            state, roll_sp, pitch_sp, yaw_rate_sp, dt, integrate=collective > 0.4 * self.weight
         )
         throttle, info = self.mixer.mix(collective, torque, voltage)
         self.telemetry = {
@@ -273,7 +322,8 @@ class FlightController:
             "rp_scale": info["rp_scale"],
             "yaw_scale": info["yaw_scale"],
             "spool": False,
-            "vz_setpoint": self.vz_setpoint if self.mode is FlightMode.ALT_HOLD else None,
+            "vz_setpoint": self.vz_setpoint if self.mode is not FlightMode.ANGLE else None,
+            "tilt_sp": (roll_sp, pitch_sp),
         }
         return throttle
 
@@ -298,7 +348,7 @@ class FlightController:
 
     def _alt_hold(self, state, sticks, max_collective, dt):
         lim, g = self.limits, self.gains
-        z, vz = state.position[2], state.velocity[2]
+        z, _vz = state.position[2], state.velocity[2]
         s = (sticks.throttle - 0.5) * 2.0
         pilot_active = abs(s) > THROTTLE_DEADBAND
         if pilot_active and self.auto is not None:
@@ -320,6 +370,12 @@ class FlightController:
                 self.auto = None
                 self.say("takeoff complete, holding altitude")
 
+        return self._vertical(state, vz_sp, max_collective, dt)
+
+    def _vertical(self, state, vz_sp, max_collective, dt, guided: bool = False):
+        """Climb-rate loop shared by ALT_HOLD and GUIDED, with the landing detector."""
+        g = self.gains
+        z, vz = state.position[2], state.velocity[2]
         if self.landed:
             if vz_sp > 0.2 or self.auto == "takeoff":
                 self.landed = False
@@ -335,31 +391,82 @@ class FlightController:
         tilt = max(state.rotation[2, 2], 0.6)
         collective = float(np.clip(self.mass * (G + accel) / tilt, 0.0, max_collective))
 
-        # Landing detector (like ArduPilot's): we ask to go down but are not moving, so the
-        # ground is in the way; or we barely need any thrust to stay put.
-        blocked = vz_sp < -0.1 and abs(vz) < 0.08 and collective < 0.95 * self.weight
-        idle = vz_sp <= 0.0 and abs(vz) < 0.15 and collective < 0.6 * self.weight
+        # Landing detector (like PX4's / ArduPilot's): we ask to go down but are not moving,
+        # so the ground is in the way; or we barely need any thrust to stay put. The timer
+        # leaks instead of resetting, so bounces and sensor noise do not restart it.
+        need = self.mass * (G + accel)
+        blocked = vz_sp < -0.1 and abs(vz) < 0.15 and need < 1.0 * self.weight
+        idle = vz_sp <= 0.0 and abs(vz) < 0.15 and need < 0.6 * self.weight
         if blocked or idle:
             self._landed_timer += dt
-            if self._landed_timer > 0.7:
-                self.landed = True
-                self._landed_timer = 0.0
-                if self.auto == "land":
-                    self.auto = None
-                    self.disarm("landed")
-                return 0.0, True
         else:
+            self._landed_timer = max(0.0, self._landed_timer - 2 * dt)
+        # "Ground contact" stage: stop fighting for position (that tips a skidding drone
+        # over in wind), level out and let the thrust down so the legs settle.
+        self.ground_contact = self._landed_timer > 0.15 and vz_sp < 0.1
+        if self.ground_contact:
+            # Throttle down fast (ArduPilot: "land complete maybe" -> spool down). A drone
+            # light on its legs pivots over them, and its tilted thrust then pushes it over.
+            k = max(0.25, 0.8 - 2.0 * (self._landed_timer - 0.15))
+            collective = min(collective, k * self.weight)
+            self.vz_i = min(self.vz_i, 0.0)
+            if state.rotation[2, 2] < math.cos(math.radians(35)):
+                self.landed = True
+                self.ground_contact = False
+                self._landed_timer = 0.0
+                self.auto = None
+                self.disarm("tipping over on touchdown")
+                return 0.0, True
+        if self._landed_timer > 0.7:
+            self.landed = True
+            self.ground_contact = False
             self._landed_timer = 0.0
+            if self.auto == "land" or guided:
+                self.auto = None
+                self.disarm("landed")
+            return 0.0, True
         self.vz_setpoint = vz_sp
         return collective, False
 
-    def _attitude(self, state, sticks, dt, integrate: bool):
-        lim, g = self.limits, self.gains
+    def _stick_attitude(self, sticks: Sticks) -> tuple[float, float, float]:
+        lim = self.limits
         max_angle = math.radians(lim.max_angle_deg)
-        roll_sp = sticks.roll * max_angle
-        pitch_sp = sticks.pitch * max_angle
-        yaw_rate_sp = -sticks.yaw * math.radians(lim.max_yaw_rate_dps)
+        return (
+            sticks.roll * max_angle,
+            sticks.pitch * max_angle,
+            -sticks.yaw * math.radians(lim.max_yaw_rate_dps),
+        )
 
+    def _guided_setpoint(self, state) -> VelocitySetpoint:
+        sp = self.guided_sp
+        if state.time - sp.time > GUIDED_TIMEOUT_S:
+            if not self._guided_timed_out:
+                self._guided_timed_out = True
+                self.say("guided: no setpoints, holding position")
+            return VelocitySetpoint(time=state.time)
+        return sp
+
+    def _velocity_to_tilt(self, state, sp: VelocitySetpoint, dt: float, active: bool):
+        """Horizontal velocity loop: velocity error -> acceleration -> tilt angles."""
+        g = self.gains
+        max_tilt = math.radians(self.limits.max_angle_deg)
+        err = np.array([sp.vx, sp.vy]) - state.velocity[:2]
+        if active:  # the integrator learns the wind; capped at ~0.35 g
+            self.vel_i = np.clip(self.vel_i + err * dt, -3.5 / g.vel_ki, 3.5 / g.vel_ki)
+        accel = g.vel_kp * err + g.vel_ki * self.vel_i
+        a_max = G * math.tan(max_tilt)
+        norm = float(np.linalg.norm(accel))
+        if norm > a_max:
+            accel *= a_max / norm
+        yaw = state.euler[2]
+        a_fwd = math.cos(yaw) * accel[0] + math.sin(yaw) * accel[1]
+        a_left = -math.sin(yaw) * accel[0] + math.cos(yaw) * accel[1]
+        pitch_sp = math.atan2(a_fwd, G)  # nose down accelerates forward (FLU)
+        roll_sp = math.atan2(-a_left, G)  # right side down accelerates right (-y)
+        return roll_sp, pitch_sp
+
+    def _attitude(self, state, roll_sp, pitch_sp, yaw_rate_sp, dt, integrate: bool):
+        g = self.gains
         q = state.quaternion
         q_sp = quat_from_euler(roll_sp, pitch_sp, state.euler[2])
         q_err = quat_mul(quat_conj(q), q_sp)

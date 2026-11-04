@@ -44,10 +44,27 @@ camera:
   resolution: [640, 480]
   power_w: 1.0
 
+down_camera:
+  name: Arducam IMX219 (down)
+  mass_g: 6
+  tilt_deg: -90
+  fov_deg: 77
+  resolution: [640, 480]
+  power_w: 0.8
+  fps: 30
+  exposure_ms: 8
+  noise_std: 2.0
+  distortion_k1: -0.04
+  pipeline_latency_ms: 40
+
 compute:
   name: Jetson Orin Nano Super (carrier + fan)
   mass_g: 200
   power_w: 15.0
+  idle_power_w: 7.0
+  benchmarks:
+    aruco_vga_ms: 10.0         # OpenCV on one Cortex-A78AE core (1.7 GHz)
+    yolo11n_640_ms: 8.0        # TensorRT FP16 on the GPU
 
 components:
   - { name: Pixhawk-class FC, mass_g: 40, power_w: 1.5 }
@@ -56,7 +73,15 @@ components:
   - { name: power module + BEC, mass_g: 30 }
   - { name: RC receiver, mass_g: 5, power_w: 0.3 }
   - { name: telemetry radio, mass_g: 20, power_w: 1.0 }
+  - { name: TF-Luna lidar rangefinder, mass_g: 5, power_w: 0.4 }
   - { name: wiring + mounts, mass_g: 60 }
+
+sensors:
+  velocity_source: gps         # M9N/M10 class GPS on a mast
+  gps_pos_noise_m: 0.5
+  gps_vel_noise_mps: 0.05
+  baro_noise_m: 0.1            # baro inside a Pixhawk, foam-covered
+  rangefinder_max_m: 8
 
 fc:
   max_angle_deg: 30
