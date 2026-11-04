@@ -7,7 +7,7 @@
 A hardware-agnostic quadcopter simulator: motors, propellers, battery and onboard computer
 are parameters, not assumptions. The physics follows from the parts you pick.
 
-[Русская версия](README.ru.md) · [How it works](docs/how-it-works.md) · [Precision landing](docs/precision-landing.md) · [Choosing hardware](docs/hardware.md)
+[Русская версия](README.ru.md) · [How it works](docs/how-it-works.md) · [Precision landing](docs/precision-landing.md) · [Choosing hardware](docs/hardware.md) · [Performance & laptops](docs/performance.md)
 
 ![demo flight](docs/media/demo.gif)
 
@@ -48,11 +48,19 @@ a Pixhawk, an F405 board or an ESP32.
   (EdgeTX/OpenTX radios appear as joysticks). Learn on the same radio you will fly.
 - **Three views:** chase camera, the drone's own FPV camera (mount, tilt, FOV and
   resolution from the profile), and a line-of-sight pilot view from the ground.
-- **HUD:** altitude, climb rate, speed, attitude indicator, battery voltage/current/power,
-  remaining time at current draw, stick positions, per-motor throttle.
+- **HUD** in cards around the edges, with the 3D view free in the middle. It shows
+  altitude, climb rate, speed and heading, an attitude indicator, wind relative to the nose,
+  battery (voltage, current, power, time left), sticks and per-motor throttle. During a
+  mission it adds the CV pipeline: compute load, latency, the camera frame as the CV code
+  sees it. Fonts are anti-aliased (Inter, JetBrains Mono) and scale with the window.
+  `Tab`: full, minimal, off.
+- **Runs on a laptop.** Graphics presets `--quality auto|low|medium|high` pick themselves
+  from the GPU and step down if the frame rate drops. A slow PC never changes the results,
+  it only runs slower than real time (shown in the HUD).
+  [Details](docs/performance.md).
 - **Performance calculator:** `drone-sim info` prints mass breakdown, thrust-to-weight,
   hover throttle and current, compute share of the power budget, flight time and warnings.
-- Runs natively on **Windows**, Linux and macOS. 110+ tests, CI on every push.
+- Runs natively on **Windows**, Linux and macOS. 140+ tests, CI on every push.
 
 <table>
 <tr>
@@ -90,6 +98,7 @@ drone-sim joystick                    # show live axes, to map a transmitter
 drone-sim fly --wind 5 --gust 1.5             # gusty day
 drone-sim land                                # autonomous precision landing, in a window
 drone-sim land esp32_mini --runs 20 --wind 4  # statistics, headless
+drone-sim fly --quality low --size 1280x720   # weak laptop GPU
 drone-sim fly --headless --script demo --record demo.gif
 ```
 
@@ -107,6 +116,8 @@ drone-sim fly --headless --script demo --record demo.gif
 | `C` | `RB` | chase → FPV → pilot view |
 | `G` | `LB` | precision landing on the marker (any stick: take over) |
 | `R` | `Back` | reset |
+| `Tab` | | HUD: full, minimal, off |
+| `F11` | | fullscreen |
 | `P`, `H`, `Esc` | `Start` | pause, help, quit |
 
 **RC transmitter:** the default map is AETR (CH1 roll, CH2 pitch, CH3 throttle, CH4 yaw),
@@ -206,7 +217,7 @@ Details, equations and design choices: [docs/how-it-works.md](docs/how-it-works.
 
 ```powershell
 pip install -e ".[dev]"
-pytest              # 110+ tests: models, controller, sensors, CV, full landings per profile
+pytest              # 140+ tests: models, controller, sensors, CV, HUD, full landings per profile
 ruff check src tests
 ```
 

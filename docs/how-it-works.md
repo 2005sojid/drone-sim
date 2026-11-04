@@ -122,9 +122,14 @@ sticks ─→ desired angle ─P→ desired rate ─PI→ angular accel ─→ t
 - **Mixer.** Inverts the allocation matrix (motor positions, spin directions,
   torque-to-thrust ratio). When a request is impossible it keeps roll/pitch first, then
   total thrust, then yaw. This is why the drone stays level at full throttle.
-- **Landing detector.** Works like ArduPilot's and PX4's: we ask to descend but are not
-  moving, or we need almost no thrust. The timer leaks instead of resetting, so a bounce
-  does not restart it. After 0.15 s comes the **ground contact** stage: the motors spool
+- **Landing detector.** Works like ArduPilot's and PX4's. Either a clear descent
+  (faster than 0.2 m/s) has been commanded for 0.5 s, yet we are not moving and the thrust
+  is already below hover, or we need almost no thrust at all. The commanded descent has
+  to be well above the "not moving" threshold: otherwise a drone that simply follows a
+  slow descent in the air looks blocked by the ground (an early version had exactly this
+  bug and saw "ground" at 6 m). With a rangefinder, nothing counts above 1 m. The timer
+  leaks instead of resetting, so a bounce does not restart it. After 0.15 s comes the
+  **ground contact** stage: the motors spool
   down fast, the drone levels out and stops fighting for position. Without that stage a
   drone landing with sideways speed or in wind trips over its legs. After 0.7 s it counts
   as landed and auto-land or `GUIDED` disarms. Tilting past 35° on the ground disarms at
@@ -133,7 +138,9 @@ sticks ─→ desired angle ─P→ desired rate ─PI→ angular accel ─→ t
 - **`GUIDED` mode** is for a companion computer, like PX4 `OFFBOARD` and ArduPilot
   `GUIDED`. It takes world-frame velocity setpoints. Velocity error goes through a PI loop
   (the integrator learns the wind) to acceleration, then to tilt. If setpoints stop
-  arriving for 0.5 s, the drone holds still.
+  arriving for 0.5 s, the drone stops and holds its altitude (the PX4 / ArduPilot
+  failsafe). Switching between `ALT_HOLD` and `GUIDED` keeps the climb-rate integrator,
+  so the drone does not sag when a companion computer takes over.
 
 The FC flies on its **estimate** of the state, never on the truth (next section).
 
@@ -149,10 +156,11 @@ profile's `sensors` section:
 
 | Quantity | Error model | Typical values |
 |---|---|---|
-| attitude | 0.3° wandering (yaw ×3: magnetometer) | all |
+| roll, pitch | wandering, from gravity | 0.3° |
+| heading | wandering, from the magnetometer | 2° |
 | gyro | white noise | 0.15 °/s |
 | altitude | baro: ~0.15–0.3 m wandering; rangefinder in range: 2 cm | |
-| velocity | GPS: ~6 cm/s; optical flow: grows with height | flow 4 % of height |
+| velocity | GPS: ~6 cm/s in world axes; optical flow: 2 cm/s + 3 % of height, measured in body axes and turned by the estimated heading, unusable below 8 cm | |
 | position | GPS: ~0.5–0.8 m wandering (30 s); flow: integral of velocity error, drifts | |
 
 That is why the ESP32 micro (optical flow) drifts slowly and gets worse higher up, and why
@@ -170,12 +178,18 @@ believes (control, and your code).
 Everything a vision feature needs to be honest about:
 
 - **Camera.** Rendered at the profile's resolution and fps, with motion blur over the
-  exposure, lens distortion and noise.
+  exposure, lens distortion and noise. The field of view in the profile is that of the
+  real, distorted image: the focal length is chosen so that the image edge sees exactly
+  that angle, and the ideal image is rendered with a margin, because barrel distortion
+  pulls in light from outside the pinhole frame.
 - **Compute.** Each profile lists benchmarks for its board (`compute.benchmarks`: ms per
   640×480 frame for ArUco, YOLO11n…). Latency scales with pixels. While the computer is
   busy, new frames are skipped. Its load sets its power draw, and the battery feels it.
 - **Link.** With no onboard computer, CV runs on the PC: video crosses Wi-Fi with latency,
-  jitter, loss and JPEG compression, and commands come back the same way.
+  jitter and JPEG compression. Losses come in bursts (a two-state Gilbert model with the
+  profile's average rate and `loss_burst` frames per burst), and now and then a stall
+  (`stall_rate`, `stall_ms`) holds a frame up. Frames arrive in order, as over TCP or
+  RTP: a stalled frame holds up the ones behind it. Commands come back the same way.
 
 Details and results: [precision-landing.md](precision-landing.md).
 

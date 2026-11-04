@@ -35,7 +35,7 @@ landing fails for reasons that are all in this chain:
 | Camera | Rendered at the profile's resolution and fps. **Motion blur** from the drone's angular and linear speed over the exposure time; **barrel distortion** (`distortion_k1`); **sensor noise**. Intrinsics from the field of view, as a calibration would report them. | [`sensors/camera.py`](../src/drone_sim/sensors/camera.py) |
 | Mount | Down camera under the frame. A main camera tilted to −90° (the ESP32 micro) also counts. When the drone tilts against the wind, the camera tilts with it. | [`physics/scene.py`](../src/drone_sim/physics/scene.py) |
 | Computer | Each profile lists **benchmarks** (ms per 640×480 frame) for its board. Latency scales with pixel count. While the computer is busy, new frames are **skipped**. The load sets the power draw, which drains the battery. | [`companion/hardware.py`](../src/drone_sim/companion/hardware.py) |
-| Link | With no onboard computer, video goes to the PC: **latency + jitter, frame loss, JPEG** at the profile's quality, fps cap. Commands come back with their own latency and loss. | [`companion/hardware.py`](../src/drone_sim/companion/hardware.py) |
+| Link | With no onboard computer, video goes to the PC: **latency + jitter, JPEG** at the profile's quality, fps cap. **Losses come in bursts**, occasional **stalls** hold a frame up, and frames arrive **in order** (a stalled frame delays the ones behind it, as over TCP). Commands come back with their own latency and loss. | [`companion/hardware.py`](../src/drone_sim/companion/hardware.py) |
 | Detector | `cv2.aruco` + `solvePnP (IPPE_SQUARE)`, then camera → body → world using the **estimated** attitude at the moment of capture. | [`perception/aruco.py`](../src/drone_sim/perception/aruco.py) |
 | Flight controller | The FC flies on its **estimate** (GPS or optical flow, barometer or rangefinder, attitude errors), not on the truth. `GUIDED` mode takes velocity setpoints, as PX4 `OFFBOARD` / ArduPilot `GUIDED` do. | [`sensors/estimator.py`](../src/drone_sim/sensors/estimator.py), [`fc/controller.py`](../src/drone_sim/fc/controller.py) |
 | Wind | Mean wind with height shear and random gusts. It pushes on the body and the rotors through their airspeed. | [`physics/wind.py`](../src/drone_sim/physics/wind.py) |
@@ -60,8 +60,12 @@ TAKEOFF ─► GOTO (GPS hint, ±1.5 m) ─► SEARCH (square spiral) ─► ALI
   velocity is smooth. PX4's landing-target estimator does the same.
 - **Descent cone.** The drone descends only while it is within `0.15 m + 12 %` of its
   height from the target, otherwise it stops and corrects.
-- **FINAL.** Below about 0.7 m the marker no longer fits the frame. The drone commits and
-  descends blind on odometry, with sideways speed limited to almost zero.
+- **Centre, then commit.** On the last stretch above 0.7 m the drone descends at full
+  rate only within the commit radius (`10 cm + 6 %` of height) and creeps down while it
+  centres. Below 0.7 m it holds height until it is centred.
+- **FINAL.** Below about 0.7 m the marker no longer fits the frame. Once the error is
+  inside the commit radius and the drone is not drifting, it commits and descends blind on
+  odometry, with sideways speed limited to almost zero.
 - **LOST.** If the marker is lost for 1 s, the drone stops descending. After 2 s it climbs
   to see more, and after 10 s it searches again. After three failed re-searches it lands
   in place.
@@ -88,30 +92,61 @@ real drones:
    The gain is now derived from the FC's velocity gain (PX4 keeps a ratio of about 2).
 5. **The baro is offset at arming.** Takeoff is complete when the FC says so, not when the
    estimated altitude crosses an absolute number.
+6. **A landing detector can see the ground at 6 m.** "We ask to descend but do not move"
+   is also true when the drone simply follows a slow descent: −0.1 m/s commanded, and the
+   "not moving" threshold was 0.15 m/s. In wind the detector kept firing in mid-air, the
+   FC cut thrust and stopped holding position. PX4 requires the commanded descent to be
+   clearly above the threshold, and so does this FC now. A consequence for your own code:
+   land at a normal landing speed (≥ 0.3 m/s). Creep down and the FC will not notice the
+   ground.
+7. **Landing gear geometry decides tip-overs.** With legs under the body (11 × 11 cm on a
+   450 with 12 cm legs) the drone tipped at 20° and went over on a 0.4 m/s gusty
+   touchdown. With legs under the arms (22 × 22 cm, like an F450) the same touchdowns
+   are fine.
+8. **Wind shear in the last half metre.** The wind is weaker near the ground. The velocity
+   loop's integrator still holds the tilt it learned higher up, so during the blind final
+   descent the drone accelerates *into* the wind and lands 10–30 cm upwind. A slow
+   (10-inch) frame cannot correct it in time. Real fixes: see the marker all the way down
+   (a nested marker or a gimbal), or a faster velocity loop.
+9. **Commit only when centred.** If the descent cone is wider than the commit radius, the
+   drone arrives at the commit height off centre, never commits, and keeps descending
+   until it touches down with that error.
 
 ## Results
 
 | Profile | CV runs on | Wind | Landed within 25 cm | Median error | 90 % within | Mean time |
 |---|---|---:|---:|---:|---:|---:|
-| `esp32_mini` | PC over Wi-Fi (≈130–230 ms) | calm | 10/10 | 4 cm | 8 cm | 17 s |
-| `esp32_mini` | PC over Wi-Fi | 5 m/s | 9/10 | 15 cm | 24 cm | 26 s |
-| `quad5_pi5_hailo` | onboard Pi 5 (43 ms, 24 % load, +1.3 W) | calm | 10/10 | 11 cm | 15 cm | 21 s |
-| `quad5_pi5_hailo` | onboard | 5 m/s | 7/10 | 19 cm | 33 cm | 27 s |
-| `quad450_jetson` | onboard Jetson (50 ms, 29 % load) | calm | 9/10 | 12 cm | 25 cm | 20 s |
-| `quad450_jetson` | onboard | 5 m/s | 7/10 | 18 cm | 29 cm | 41 s |
+| `esp32_mini` | PC over Wi-Fi (≈130–230 ms, stalls up to 1–2 s) | calm | 10/10 | 5 cm | 8 cm | 18 s |
+| `esp32_mini` | PC over Wi-Fi | 5 m/s | 8/10 | 18 cm | 27 cm | 31 s |
+| `quad5_pi5_hailo` | onboard Pi 5 (43 ms, 23 % load, +1.3 W) | calm | 10/10 | 10 cm | 13 cm | 21 s |
+| `quad5_pi5_hailo` | onboard | 5 m/s | 7/10 | 20 cm | 31 cm | 29 s |
+| `quad450_jetson` | onboard Jetson (50 ms, 29 % load) | calm | 9/10 | 8 cm | 19 cm | 21 s |
+| `quad450_jetson` | onboard | 5 m/s | 5/10, 4 gave up | 16 cm | 27 cm | 53 s |
 
-No crashes in 60 runs. Two things stand out:
+No crashes in 60 runs. "Gave up" means it could not settle over the marker within 60 s and
+landed in place, without tipping over. The error statistics are for the landings on the
+pad. What stands out:
 
 - The tiny ESP32 lands *more* precisely in calm air than the GPS quads. Its velocity comes
   from optical flow, which gets better close to the ground, while GPS velocity keeps its
   ~6 cm/s error, and that error adds up in the blind last 0.7 m. This is why real
-  precision-landing kits add a downward flow sensor and a rangefinder.
-- In wind, the heavy 450 with slow 10" props takes twice as long: it has to wait for the
-  gusts to let it settle inside the descent cone.
+  precision-landing kits add a downward flow sensor and a rangefinder. (The flow's error
+  floor of 2 cm/s and the 8 cm minimum range are modelled.)
+- Wind costs every drone about 10 cm, mostly in the blind last 0.7 m through the wind
+  shear (lesson 8).
+- The heavy 450 with slow 10" props is the weakest in wind. Its fixed camera tilts by
+  10–18° to hold position, so the marker keeps sliding out of view around 1 m, and it
+  takes twice as long. This is the case for a gimbal.
 
-Each line is 10 landings with different random seeds (wind, gusts, sensor errors, link
+Each line is 10 landings with seeds 10–19 (wind, gusts, sensor errors, link
 loss, GPS error of the pad's coordinate). Gusts are 25 % of the mean wind. Error is the
 true distance between the drone's centre and the marker's centre after touchdown.
+Reproduce a line with `drone-sim land quad450_jetson --headless --runs 10 --wind 5 --seed 10`.
+
+An earlier version of this page reported better numbers for wind (for example 7/10 for
+the 450). An independent review found that they included two bugs: tip-overs were
+counted as landings, and the landing detector fired in mid-air. Both are fixed, and the
+table above is measured after the fixes.
 
 ## Plugging in your own detector
 
