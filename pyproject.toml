@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "drone-sim"
+version = "0.1.0"
+description = "Hardware-agnostic quadcopter simulator: describe your drone in YAML, fly it, then build it."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{ name = "2005sojid" }]
+dependencies = [
+    "mujoco>=3.2",
+    "numpy>=1.26",
+    "pygame-ce>=2.5",
+    "pyyaml>=6.0",
+    "pillow>=10.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[project.scripts]
+drone-sim = "drone_sim.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "N", "SIM", "RUF"]
+ignore = ["RUF001", "RUF002", "RUF003", "N806"]  # N806: R for rotation matrices
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["N802", "N806"]
