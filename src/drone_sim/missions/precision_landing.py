@@ -1,0 +1,420 @@
+"""Precision landing on an ArUco marker.
+
+The same logic PX4 / ArduPilot precision landing uses, written as a companion-computer
+program that only sees what a real one would see:
+
+* the flight controller's *estimated* position and attitude (noisy GPS or drifting flow);
+* marker observations from ``VisionPipeline``, late by the real pipeline latency;
+* commands reach the FC late as well (``CommandChannel``).
+
+Phases::
+
+    TAKEOFF -> GOTO (GPS hint of the pad) -> SEARCH (square spiral) -> ALIGN -> FINAL -> LANDED
+                                                         ^              |
+                                                         +--- LOST <----+   (marker not seen)
+
+Latency compensation: each observation is turned into a target position in a local
+*odometry* frame (the integral of the FC's velocity estimate), using where the drone was at
+the moment of capture. The target does not move, so a 150 ms old observation is still
+exactly as valid as a fresh one; only the drone has moved since, and that is known.
+
+Why odometry and not the GPS position: GPS position wanders by tens of centimetres within
+seconds, velocity is far smoother. That is why PX4's landing target estimator works on
+relative position plus vehicle motion too.
+"""
+
+from __future__ import annotations
+
+import math
+from collections import deque
+from dataclasses import dataclass, field
+from enum import StrEnum
+
+import numpy as np
+
+from drone_sim.companion.runtime import CommandChannel, VisionPipeline, VisionResult
+from drone_sim.fc.controller import FlightMode, Sticks
+from drone_sim.physics.scene import LANDING_MARKER_SIZE_M, LANDING_TARGET_XY
+from drone_sim.vehicle import Vehicle
+
+MIN_MARKER_PX = 26.0  # below this a 4x4 marker stops decoding reliably under noise/JPEG
+
+
+class Phase(StrEnum):
+    TAKEOFF = "TAKEOFF"
+    GOTO = "GOTO"
+    SEARCH = "SEARCH"
+    ALIGN = "ALIGN"
+    LOST = "LOST"
+    FINAL = "FINAL"
+    LANDED = "LANDED"
+    ABORT = "ABORT"
+    CRASHED = "CRASHED"
+    CANCELLED = "CANCELLED"
+
+
+DONE = (Phase.LANDED, Phase.CRASHED, Phase.CANCELLED)
+
+
+@dataclass
+class LandingParams:
+    search_alt: float | None = None  # None: derived from the camera (marker >= MIN_MARKER_PX)
+    hint_xy: tuple[float, float] = LANDING_TARGET_XY
+    hint_error_m: float = 1.5  # how wrong the pad's surveyed GPS coordinate is
+    cruise_speed: float = 3.0
+    search_speed: float = 1.5
+    align_kp: float | None = None  # 1/s, position error -> velocity; None: from the FC gains
+    descent_fast: float = 0.8
+    descent_slow: float = 0.35
+    descent_final: float = 0.5  # blind part: get it over with, like PX4's final land speed
+    slow_below: float = 2.0
+    lost_hold_s: float = 1.0  # stop descending
+    lost_climb_s: float = 2.0  # then climb back to regain the view
+    lost_search_s: float = 10.0  # then search again
+    max_retries: int = 3
+    search_timeout_s: float = 90.0
+    align_timeout_s: float = 60.0  # cannot settle over the pad (gusts): give up
+    rate_hz: float = 20.0
+
+
+@dataclass
+class LandingReport:
+    profile: str
+    phase: Phase
+    landed: bool
+    error_m: float | None  # true horizontal distance from the marker centre
+    flight_time_s: float
+    retries: int
+    losses: int
+    detections: int
+    frames: int
+    dropped_busy: int
+    lost_link: int
+    max_latency_s: float
+    mean_compute_load: float
+    energy_mah: float
+    log: list[tuple[float, str]] = field(default_factory=list)
+
+    @property
+    def success(self) -> bool:
+        return self.landed and self.error_m is not None and self.error_m < 0.25
+
+    def summary(self) -> str:
+        if self.landed:
+            res = f"landed {self.error_m * 100:4.0f} cm from the marker centre"
+        else:
+            res = self.phase.value.lower()
+        return (
+            f"{res} | {self.flight_time_s:5.1f} s, {self.energy_mah:4.0f} mAh | "
+            f"detections {self.detections}/{self.frames} frames, "
+            f"lost on link {self.lost_link}, skipped (CPU busy) {self.dropped_busy}, "
+            f"latency up to {self.max_latency_s * 1000:.0f} ms | "
+            f"CPU load {self.mean_compute_load * 100:.0f} % | "
+            f"marker lost {self.losses}x, re-searches {self.retries}"
+        )
+
+
+class PrecisionLanding:
+    def __init__(
+        self,
+        vehicle: Vehicle,
+        pipeline: VisionPipeline,
+        channel: CommandChannel,
+        params: LandingParams | None = None,
+        seed: int = 0,
+    ) -> None:
+        self.v = vehicle
+        self.vision = pipeline
+        self.cmd = channel
+        self.p = params or LandingParams()
+        rng = np.random.default_rng(seed + 31)
+        ang = rng.uniform(0, 2 * math.pi)
+        err = abs(rng.normal(0, self.p.hint_error_m))
+        self.hint = np.array(self.p.hint_xy) + err * np.array([math.cos(ang), math.sin(ang)])
+
+        cam = pipeline.cam_cfg
+        self.focal_px = (cam.resolution[1] / 2) / math.tan(math.radians(cam.vertical_fov_deg) / 2)
+        self.max_detect_h = LANDING_MARKER_SIZE_M * self.focal_px / MIN_MARKER_PX
+        self.search_alt = self.p.search_alt or float(np.clip(0.8 * self.max_detect_h, 2.0, 8.0))
+        # Below this the marker (plus margin) no longer fits the frame: commit to the landing.
+        half_vfov = math.radians(cam.vertical_fov_deg) / 2
+        self.final_h = 1.25 * (LANDING_MARKER_SIZE_M / 2) / math.tan(half_vfov) + 0.1
+        footprint = 2 * self.search_alt * math.tan(math.radians(cam.vertical_fov_deg) / 2)
+        self.search_spacing = max(0.6 * footprint, 1.0)
+
+        # A position loop must be clearly slower than the velocity loop under it, or the
+        # cascade rings (PX4 keeps a ratio of ~2). Slow big-prop frames get a gentler one.
+        self.align_kp = self.p.align_kp or min(0.9, vehicle.fc.gains.vel_kp / 2.5)
+
+        self.phase = Phase.TAKEOFF
+        self.phase_t = 0.0
+        self.log: list[tuple[float, str]] = []
+        self.target: np.ndarray | None = None  # marker xy in the odometry frame
+        self.odom = np.zeros(3)  # integral of the estimated velocity
+        self._odom_hist: deque = deque(maxlen=400)  # (t, odom), ~0.8 s at 500 Hz
+        self.n_obs = 0
+        self.last_seen = -1e9
+        self.last_h = self.search_alt
+        self._h_ref_z = 0.0
+        self.retries = 0  # full re-searches
+        self.losses = 0  # brief marker losses
+        self._align_start: float | None = None
+        self.alt_sp = self.search_alt
+        self._waypoints: list[np.ndarray] = []
+        self._next_tick = 0.0
+        self._load_sum = 0.0
+        self._load_n = 0
+        self._started = False
+
+    # ---- helpers -------------------------------------------------------------------------
+    @property
+    def done(self) -> bool:
+        return self.phase in DONE
+
+    def cancel(self, why: str) -> None:
+        self._set(Phase.CANCELLED, why)
+
+    def target_offset(self):
+        """Estimated marker position relative to the drone (x, y), or None."""
+        return None if self.target is None else self.target - self.odom[:2]
+
+    @property
+    def now(self) -> float:
+        return self.v.state.time
+
+    def _set(self, phase: Phase, why: str = "") -> None:
+        if phase is self.phase:
+            return
+        self.phase = phase
+        self.phase_t = self.now
+        self.log.append((self.now, f"{phase.value}" + (f": {why}" if why else "")))
+
+    def _ingest(self, results: list[VisionResult]) -> None:
+        for r in results:
+            obs = r.observation
+            if obs is None:
+                continue
+            f = r.frame
+            new = self._odom_at(f.t_capture)[:2] + obs.offset_world[:2]
+            if self.target is None or self.n_obs == 0:
+                self.target = new
+            else:
+                jump = float(np.linalg.norm(new - self.target))
+                if self.n_obs >= 3 and jump > max(1.0, 0.3 * obs.height):
+                    continue  # outlier (bad pose from a half-visible marker)
+                alpha = 0.5 if obs.height > 1.5 else 0.35
+                self.target = self.target + alpha * (new - self.target)
+            self.n_obs += 1
+            self.last_seen = self.now
+            # Height above the marker now = measured then + what the estimate climbed since.
+            self.last_h = obs.height
+            self._h_ref_z = self._odom_at(f.t_capture)[2]
+
+    def height_above_pad(self) -> float:
+        """Height above the pad: the last vision fix, carried forward by the FC's estimate."""
+        return self.last_h + (self.odom[2] - self._h_ref_z)
+
+    def _odom_at(self, t: float) -> np.ndarray:
+        for t_i, o in reversed(self._odom_hist):
+            if t_i <= t + 1e-9:
+                return o
+        return self._odom_hist[0][1] if self._odom_hist else self.odom
+
+    def _hold_alt(self, alt: float) -> float:
+        est = self.v.estimate
+        return float(np.clip(1.2 * (alt - est.altitude), -1.0, 1.5))
+
+    def _fly_to(self, xy: np.ndarray, speed: float) -> float:
+        d = xy - self.v.estimate.position[:2]
+        dist = float(np.linalg.norm(d))
+        v = d / dist * min(speed, 0.8 * dist) if dist > 1e-3 else np.zeros(2)
+        self.cmd.send(v[0], v[1], self._hold_alt(self.alt_sp))
+        return dist
+
+    def _spiral(self) -> list[np.ndarray]:
+        pts, pos = [], self.hint.copy()
+        dirs = [np.array(d, float) for d in ((1, 0), (0, 1), (-1, 0), (0, -1))]
+        leg = 1
+        for i in range(12):
+            pos = pos + dirs[i % 4] * leg * self.search_spacing
+            pts.append(pos.copy())
+            if i % 2 == 1:
+                leg += 1
+        return pts
+
+    # ---- main loop -----------------------------------------------------------------------
+    def update(self) -> None:
+        """Call every physics step."""
+        est = self.v.estimate
+        self.odom = self.odom + est.velocity * self.v.dt
+        self._odom_hist.append((est.time, self.odom))
+        self.cmd.update()
+        results = self.vision.update()
+        self._ingest(results)
+        if self.now + 1e-9 < self._next_tick:
+            return
+        self._next_tick = self.now + 1.0 / self.p.rate_hz
+        self._load_sum += self.v.compute_load
+        self._load_n += 1
+        self._tick()
+
+    def _tick(self) -> None:
+        v, p = self.v, self.p
+        if v.state.crashed:
+            self._set(Phase.CRASHED, v.state.crash_reason)
+            return
+        if self.phase in DONE:
+            return
+        if self._started and not v.armed:
+            msgs = v.messages()
+            self._set(Phase.LANDED, msgs[-1] if msgs else "disarmed")
+            return
+
+        seen_recently = self.now - self.last_seen < 0.4
+        ph = self.phase
+        if ph is Phase.TAKEOFF:
+            if not self._started and v.armed and not v.fc.landed:
+                # Started in the air: go straight to the pad at the search altitude.
+                self._started = True
+                v.set_mode(FlightMode.GUIDED)
+                self._set(Phase.GOTO, "flying to the pad's GPS coordinate")
+                return
+            if not self._started:
+                self._started = True
+                self.log.append((self.now, f"search altitude {self.search_alt:.1f} m"))
+                v.set_sticks(Sticks(throttle=0.5))  # hands off: sticks centred
+                v.takeoff(self.search_alt)
+            elif v.fc.auto != "takeoff":  # the FC reports its takeoff complete
+                v.set_mode(FlightMode.GUIDED)
+                self._set(Phase.GOTO, "flying to the pad's GPS coordinate")
+            return
+
+        if ph in (Phase.GOTO, Phase.SEARCH) and seen_recently and self.n_obs >= 2:
+            self._set(Phase.ALIGN, "marker acquired")
+            ph = self.phase
+
+        if ph in (Phase.ALIGN, Phase.LOST):
+            if self._align_start is None:
+                self._align_start = self.now
+            elif self.now - self._align_start > p.align_timeout_s:
+                self._set(Phase.ABORT, "cannot settle over the marker, landing in place")
+                return
+
+        if ph is Phase.GOTO:
+            if self._fly_to(self.hint, p.cruise_speed) < 0.5:
+                self._waypoints = self._spiral()
+                self._set(Phase.SEARCH, "marker not in view at the hint")
+        elif ph is Phase.SEARCH:
+            if not self._waypoints or self.now - self.phase_t > p.search_timeout_s:
+                self._set(Phase.ABORT, "search failed, landing in place")
+                return
+            if self._fly_to(self._waypoints[0], p.search_speed) < 0.4:
+                self._waypoints.pop(0)
+        elif ph in (Phase.ALIGN, Phase.LOST, Phase.FINAL):
+            self._align(seen_recently)
+        elif ph is Phase.ABORT:
+            self.cmd.send(0.0, 0.0, -p.descent_slow)
+
+    def _align(self, seen_recently: bool) -> None:
+        p, est = self.p, self.v.estimate
+        if self.target is None:
+            return
+        err = self.target - self.odom[:2]
+        dist = float(np.linalg.norm(err))
+        h = self.height_above_pad()
+        if self.phase is not Phase.FINAL:
+            unseen = self.now - self.last_seen
+            if h < self.final_h and unseen > 0.5 * p.lost_hold_s and dist < 0.25:
+                self._set(Phase.FINAL, f"marker too close to see at {h:.2f} m, committing")
+                return
+            if unseen > p.lost_hold_s:
+                if self.phase is not Phase.LOST:
+                    self.losses += 1
+                    self._set(Phase.LOST, f"marker lost at {h:.1f} m, holding")
+                    self.alt_sp = min(est.altitude + 1.5, self.search_alt)
+                if unseen > p.lost_search_s:
+                    self.retries += 1
+                    if self.retries > p.max_retries:
+                        self._set(Phase.ABORT, "too many retries, landing in place")
+                        return
+                    self.n_obs = 0
+                    self._waypoints = self._spiral()
+                    self.alt_sp = self.search_alt
+                    self._set(Phase.SEARCH, "searching again")
+                    return
+                vz = self._hold_alt(self.alt_sp) if unseen > p.lost_climb_s else 0.0
+                vxy = np.clip(self.align_kp * err, -0.5, 0.5)
+                self.cmd.send(vxy[0], vxy[1], vz)
+                return
+            if self.phase is Phase.LOST and seen_recently:
+                self._set(Phase.ALIGN, "marker re-acquired")
+            if h < self.final_h and dist < 0.08 + 0.06 * h:
+                self._set(Phase.FINAL, f"committing at {h:.2f} m, error {dist:.2f} m")
+
+        final = self.phase is Phase.FINAL
+        if final:  # touch down with (almost) no sideways speed, or the legs trip it over
+            vmax = min(0.3, 0.05 + 0.4 * max(est.altitude - 0.1, 0.0))
+        else:
+            vmax = min(p.cruise_speed, 0.3 + 0.4 * max(h, 0.0))
+        vxy = self.align_kp * err
+        n = float(np.linalg.norm(vxy))
+        if n > vmax:
+            vxy *= vmax / n
+        cone = 0.15 + 0.12 * h  # ~7 deg off the vertical: the marker stays well in view
+        rate = p.descent_fast if h > p.slow_below else p.descent_slow
+        if final:
+            vz = -p.descent_final
+        elif dist < cone:
+            vz = -rate
+        elif dist < 2 * cone:
+            vz = -0.3 * rate
+        else:
+            vz = 0.0
+        self.cmd.send(vxy[0], vxy[1], vz)
+
+    # ---- results -------------------------------------------------------------------------
+    def report(self) -> LandingReport:
+        s, st = self.v.state, self.vision.stats
+        landed = self.phase is Phase.LANDED
+        err = float(np.hypot(*(s.position[:2] - np.array(self.p.hint_xy)))) if landed else None
+        return LandingReport(
+            profile=self.v.cfg.name,
+            phase=self.phase,
+            landed=landed,
+            error_m=err,
+            flight_time_s=s.time,
+            retries=self.retries,
+            losses=self.losses,
+            detections=st.detections,
+            frames=st.captured,
+            dropped_busy=st.dropped_busy,
+            lost_link=st.lost_link,
+            max_latency_s=st.max_latency,
+            mean_compute_load=self._load_sum / max(self._load_n, 1),
+            energy_mah=s.battery_used_mah,
+            log=list(self.log),
+        )
+
+
+def run_landing(
+    vehicle: Vehicle,
+    params: LandingParams | None = None,
+    seed: int = 0,
+    max_time: float = 150.0,
+    on_step=None,
+) -> LandingReport:
+    """Fly one complete precision landing headless. ``on_step(mission)`` runs every step."""
+    pipeline = VisionPipeline(vehicle, seed=seed)
+    channel = CommandChannel(vehicle, pipeline.onboard, seed=seed)
+    mission = PrecisionLanding(vehicle, pipeline, channel, params, seed=seed)
+    try:
+        while vehicle.state.time < max_time and mission.phase not in DONE:
+            mission.update()
+            vehicle.step()
+            if on_step is not None:
+                on_step(mission)
+        if mission.phase not in DONE:
+            mission.log.append((vehicle.state.time, "timeout"))
+        return mission.report()
+    finally:
+        pipeline.close()

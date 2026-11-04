@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
 import pygame
 
 from drone_sim.fc.controller import FlightMode, Sticks
@@ -147,7 +148,7 @@ class Hud:
 
         # Left: flight data.
         y0 = 116
-        self._panel(surf, pygame.Rect(10, y0, 330, 168))
+        self._panel(surf, pygame.Rect(10, y0, 330, 193))
         rows = [
             ("ALT", f"{st.altitude:6.2f} m"),
             ("V/S", f"{st.velocity[2]:+6.2f} m/s"),
@@ -158,6 +159,7 @@ class Hud:
                 f"roll {math.degrees(st.euler[0]):+5.1f}  pitch {-math.degrees(st.euler[1]):+5.1f}",
             ),
         ]
+        rows.append(("WIND", _wind_text(st.wind)))
         if fc.mode is FlightMode.ALT_HOLD and fc.armed and not fc.landed:
             rows.append(("HOLD", f"{fc.z_target - v.sim.airframe.rest_height:6.2f} m"))
         for i, (k, val) in enumerate(rows):
@@ -248,6 +250,102 @@ class Hud:
         if show_help:
             self._help(surf)
 
+    # ---- autonomous mission ------------------------------------------------------------
+    def draw_mission(self, surf: pygame.Surface, m) -> None:
+        """Companion-computer panel: what the CV pipeline costs and how the landing goes."""
+        from drone_sim.missions.precision_landing import Phase
+
+        w, _ = surf.get_size()
+        vis, st, v = m.vision, m.vision.stats, m.v
+        now = v.state.time
+        bx, y = w - 290, 190
+        self._panel(surf, pygame.Rect(bx, y, 280, 256))
+        color = {
+            Phase.LANDED: GREEN,
+            Phase.CRASHED: RED,
+            Phase.ABORT: RED,
+            Phase.LOST: YELLOW,
+            Phase.CANCELLED: DIM,
+        }.get(m.phase, CYAN)
+        self._text(surf, "PRECISION LANDING", (bx + 10, y + 6), DIM)
+        self._text(surf, m.phase.value, (bx + 10, y + 26), color, self.f_big)
+        if m.log:
+            self._text(surf, m.log[-1][1][:36], (bx + 10, y + 52), DIM, self.f_small)
+
+        comp = vis.compute.cfg
+        if vis.onboard:
+            lines = [("CV onboard:", WHITE), (comp.name[:32], DIM)]
+        else:
+            lines = [(f"CV on the ground, via {v.cfg.link.type}", WHITE), (comp.name[:32], DIM)]
+        if vis.onboard:
+            lines.append(
+                (f"load {v.compute_load * 100:3.0f} %   power {v.compute_power_w:4.1f} W", WHITE)
+            )
+        else:
+            kbps = st.link_bytes * 8 / 1000 / max(now, 1e-3)
+            lines.append((f"video {kbps:5.0f} kbit/s  loss {v.cfg.link.loss * 100:.0f} %", WHITE))
+        cam = vis.cam_cfg
+        lines += [
+            (f"camera {cam.resolution[0]}x{cam.resolution[1]} @ {vis.fps:.0f} fps", DIM),
+            (
+                f"latency {st.last_latency * 1000:4.0f} ms  results {st.result_fps(now):4.1f}/s",
+                WHITE,
+            ),
+            (f"frames {st.captured}  marker {st.detections}", DIM),
+            (f"skipped (busy) {st.dropped_busy}  lost (link) {st.lost_link}", DIM),
+            (f"motion blur {st.last_blur_px:4.1f} px", DIM),
+        ]
+        off = m.target_offset()
+        if off is not None and not m.done:
+            h_pad = m.height_above_pad()
+            lines.append((f"target  {off[0]:+5.2f} {off[1]:+5.2f} m  h {h_pad:4.1f} m", CYAN))
+        for i, (text, col) in enumerate(lines):
+            self._text(surf, text, (bx + 10, y + 72 + i * 20), col, self.f_small)
+
+        if m.phase is Phase.LANDED:
+            r = m.report()
+            col = GREEN if r.success else YELLOW
+            self._text(
+                surf,
+                f"landed {r.error_m * 100:.0f} cm from the marker",
+                (surf.get_width() // 2, surf.get_height() // 2 - 60),
+                col,
+                self.f_huge,
+                "center",
+            )
+
+    def draw_cv_inset(self, surf: pygame.Surface, m) -> None:
+        """The frame exactly as the CV code received it, with the detection drawn on it."""
+        w, h = surf.get_size()
+        res = m.vision.last_result
+        img = res.frame.image
+        ih0, iw0 = img.shape[:2]
+        iw = max(220, w // 4)
+        ih = int(iw * ih0 / iw0)
+        frame = pygame.image.frombuffer(np.ascontiguousarray(img).tobytes(), (iw0, ih0), "RGB")
+        frame = pygame.transform.smoothscale(frame, (iw, ih))
+        x, y = w - iw - 12, h - ih - 12
+        surf.blit(frame, (x, y))
+        obs = res.observation
+        if obs is not None:
+            k = iw / iw0
+            pts = [(x + px * k, y + py * k) for px, py in obs.detection.corners]
+            pygame.draw.polygon(surf, GREEN, pts, 2)
+            cx = sum(p[0] for p in pts) / 4
+            cy = sum(p[1] for p in pts) / 4
+            pygame.draw.circle(surf, RED, (int(cx), int(cy)), 4)
+        pygame.draw.line(
+            surf, YELLOW, (x + iw // 2 - 8, y + ih // 2), (x + iw // 2 + 8, y + ih // 2)
+        )
+        pygame.draw.line(
+            surf, YELLOW, (x + iw // 2, y + ih // 2 - 8), (x + iw // 2, y + ih // 2 + 8)
+        )
+        pygame.draw.rect(surf, (220, 220, 230), (x - 1, y - 1, iw + 2, ih + 2), 1)
+        age = (m.v.state.time - res.frame.t_capture) * 1000
+        label = "CV input" + ("" if obs is not None else "  (no marker)")
+        self._text(surf, label, (x + 6, y + 4), WHITE, self.f_small)
+        self._text(surf, f"{age:3.0f} ms old", (x + iw - 6, y + 4), WHITE, self.f_small, "topright")
+
     def _help(self, surf: pygame.Surface) -> None:
         w, h = surf.get_size()
         rect = pygame.Rect(0, 0, 520, 60 + 26 * len(HELP_LINES))
@@ -260,3 +358,12 @@ class Hud:
             y = rect.y + 50 + i * 26
             self._text(surf, key, (rect.x + 30, y), YELLOW)
             self._text(surf, desc, (rect.x + 150, y))
+
+
+def _wind_text(air: np.ndarray) -> str:
+    """Wind speed and where it comes FROM, compass-style (0 = +x, clockwise)."""
+    speed = float(np.hypot(air[0], air[1]))
+    if speed < 0.2:
+        return "  calm"
+    from_deg = (-math.degrees(math.atan2(-air[1], -air[0]))) % 360
+    return f"{speed:6.1f} m/s from {from_deg:3.0f} deg"

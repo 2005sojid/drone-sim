@@ -1,0 +1,99 @@
+"""ArUco marker detection and pose estimation: real OpenCV, on the degraded camera image.
+
+Nothing here is simulated: this is the exact code you would run on the drone. It gets the
+same blur, noise, distortion and JPEG artefacts a real camera would deliver, so it fails
+the same way (too far, too blurred, marker leaving the frame, shadow across it...).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import cv2
+import numpy as np
+
+from drone_sim.sensors.camera import Frame
+
+
+@dataclass
+class MarkerDetection:
+    marker_id: int
+    corners: np.ndarray  # (4, 2) pixels
+    position_cam: np.ndarray  # marker centre in the OpenCV camera frame, m
+    size_px: float  # mean edge length in the image
+    reprojection_error: float  # px
+
+    @property
+    def distance(self) -> float:
+        return float(np.linalg.norm(self.position_cam))
+
+
+@dataclass
+class TargetObservation:
+    """A detection turned into "where is the target relative to me", world-aligned."""
+
+    t_capture: float
+    offset_world: np.ndarray  # target minus drone, x/y/z in world axes (z < 0: below)
+    detection: MarkerDetection
+
+    @property
+    def height(self) -> float:
+        return float(-self.offset_world[2])
+
+    @property
+    def horizontal_error(self) -> float:
+        return float(np.hypot(*self.offset_world[:2]))
+
+
+class ArucoDetector:
+    def __init__(self, marker_sizes: dict[int, float], dictionary: int) -> None:
+        self.marker_sizes = marker_sizes
+        params = cv2.aruco.DetectorParameters()
+        params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+        self.detector = cv2.aruco.ArucoDetector(
+            cv2.aruco.getPredefinedDictionary(dictionary), params
+        )
+
+    def detect(self, frame: Frame) -> list[MarkerDetection]:
+        gray = cv2.cvtColor(frame.image, cv2.COLOR_RGB2GRAY)
+        corners, ids, _ = self.detector.detectMarkers(gray)
+        if ids is None:
+            return []
+        found = []
+        for c, marker_id in zip(corners, ids.ravel(), strict=True):
+            size = self.marker_sizes.get(int(marker_id))
+            if size is None:
+                continue
+            h = size / 2
+            obj = np.array([[-h, h, 0], [h, h, 0], [h, -h, 0], [-h, -h, 0]], dtype=np.float64)
+            img_pts = c.reshape(4, 2).astype(np.float64)
+            ok, rvec, tvec = cv2.solvePnP(
+                obj, img_pts, frame.K, frame.dist, flags=cv2.SOLVEPNP_IPPE_SQUARE
+            )
+            if not ok:
+                continue
+            proj, _ = cv2.projectPoints(obj, rvec, tvec, frame.K, frame.dist)
+            err = float(np.mean(np.linalg.norm(proj.reshape(4, 2) - img_pts, axis=1)))
+            edges = np.linalg.norm(np.roll(img_pts, -1, axis=0) - img_pts, axis=1)
+            found.append(
+                MarkerDetection(int(marker_id), img_pts, tvec.ravel(), float(edges.mean()), err)
+            )
+        return found
+
+    @staticmethod
+    def to_world_offset(frame: Frame, det: MarkerDetection) -> np.ndarray:
+        """Target position relative to the drone, rotated into world axes.
+
+        Uses the flight controller's attitude estimate at the moment of capture, as a real
+        companion computer does with timestamp-synced telemetry, so attitude errors show up
+        as position errors that grow with height.
+        """
+        p_body = frame.cam_to_body @ det.position_cam + frame.cam_pos_body
+        return frame.attitude @ p_body
+
+    def observe(self, frame: Frame) -> TargetObservation | None:
+        detections = self.detect(frame)
+        if not detections:
+            return None
+        best = max(detections, key=lambda d: d.size_px)
+        return TargetObservation(frame.t_capture, self.to_world_offset(frame, best), best)

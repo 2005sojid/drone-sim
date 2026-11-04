@@ -21,6 +21,7 @@ class Command(Enum):
     CAMERA = auto()
     PAUSE = auto()
     HELP = auto()
+    MISSION = auto()  # start / stop the autonomous mission (precision landing)
     QUIT = auto()
 
 

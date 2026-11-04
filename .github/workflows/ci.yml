@@ -14,6 +14,9 @@ jobs:
     env:
       SDL_VIDEODRIVER: dummy
       SDL_AUDIODRIVER: dummy
+      # Offscreen rendering for the camera tests: software OpenGL (no GPU on CI runners).
+      MUJOCO_GL: osmesa
+      PYOPENGL_PLATFORM: osmesa
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -21,7 +24,10 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
       - name: Install
-        run: pip install -e ".[dev]"
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libosmesa6
+          pip install -e ".[dev]" pyopengl
       - name: Lint
         run: |
           ruff check src tests
@@ -30,3 +36,5 @@ jobs:
         run: pytest
       - name: Calculator smoke test
         run: drone-sim info
+      - name: Precision landing smoke test
+        run: drone-sim land esp32_mini --headless --runs 1

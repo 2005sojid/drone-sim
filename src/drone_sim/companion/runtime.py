@@ -1,0 +1,161 @@
+"""The vision pipeline and the command channel, with real-hardware timing.
+
+``VisionPipeline`` turns the simulated camera into a stream of observations that arrive
+*when they would arrive on the real drone*:
+
+    onboard CV:  exposure -> camera pipeline -> computer (busy? frame dropped) -> result
+    ground CV:   exposure -> camera pipeline -> Wi-Fi (lost? jitter, JPEG) -> PC -> result
+
+``CommandChannel`` delivers the resulting velocity commands to the flight controller with the
+latency of the wire (UART to the FC) or of the radio link (ground station).
+"""
+
+from __future__ import annotations
+
+import heapq
+import itertools
+from collections import deque
+from dataclasses import dataclass, field
+
+from drone_sim.companion.hardware import ComputeUnit, Link
+from drone_sim.perception.aruco import ArucoDetector, TargetObservation
+from drone_sim.physics.scene import ARUCO_DICT, LANDING_MARKER_ID, LANDING_MARKER_SIZE_M
+from drone_sim.sensors.camera import CameraSensor, Frame
+from drone_sim.vehicle import Vehicle
+
+
+@dataclass
+class PipelineStats:
+    captured: int = 0
+    lost_link: int = 0
+    dropped_busy: int = 0
+    processed: int = 0
+    detections: int = 0
+    last_latency: float = 0.0  # capture -> result available, s
+    max_latency: float = 0.0
+    last_blur_px: float = 0.0
+    link_bytes: int = 0
+    _done: deque = field(default_factory=lambda: deque(maxlen=64))
+
+    def result_fps(self, now: float, window: float = 2.0) -> float:
+        recent = [t for t in self._done if t > now - window]
+        return len(recent) / window if recent else 0.0
+
+
+@dataclass
+class VisionResult:
+    available_at: float
+    frame: Frame
+    observation: TargetObservation | None
+
+    @property
+    def latency(self) -> float:
+        return self.available_at - self.frame.t_capture
+
+
+class VisionPipeline:
+    WORKLOAD = "aruco_vga_ms"
+
+    def __init__(self, vehicle: Vehicle, seed: int = 0) -> None:
+        cfg = vehicle.cfg
+        cam = cfg.landing_camera
+        if cam is None:
+            raise ValueError(
+                f"profile '{cfg.name}' has no downward-looking camera: add a down_camera "
+                "section, or tilt the main camera to -90 deg"
+            )
+        self.vehicle = vehicle
+        self.cam_cfg = cam
+        self.camera_name = "down" if cam is cfg.down_camera else "fpv"
+        sim = vehicle.sim
+        self.camera = CameraSensor(sim.model, sim.data, cam, self.camera_name, sim.body_id, seed)
+        self.onboard = cfg.cv_onboard
+        self.compute = ComputeUnit(cfg.cv_compute, self.onboard)
+        self.link = None if self.onboard else Link(cfg.link, seed + 7)
+        self.fps = cam.fps if self.onboard else min(cam.fps, cfg.link.video_fps)
+        self.detector = ArucoDetector({LANDING_MARKER_ID: LANDING_MARKER_SIZE_M}, ARUCO_DICT)
+        self.stats = PipelineStats()
+        self.last_result: VisionResult | None = None
+        self._next_capture = 0.0
+        self._pending: list = []
+        self._tie = itertools.count()
+
+    def close(self) -> None:
+        self.camera.close()
+
+    @property
+    def where(self) -> str:
+        return "onboard" if self.onboard else f"ground via {self.vehicle.cfg.link.type}"
+
+    def update(self) -> list[VisionResult]:
+        """Call every physics step. Returns the results that became available now."""
+        now = self.vehicle.state.time
+        if now + 1e-9 >= self._next_capture:
+            period = 1.0 / self.fps
+            self._next_capture = max(self._next_capture + period, now + 0.5 * period)
+            self._capture(now)
+        out = []
+        while self._pending and self._pending[0][0] <= now:
+            _, _, result = heapq.heappop(self._pending)
+            out.append(result)
+            self.last_result = result
+            self.stats.last_latency = result.latency
+            self.stats.max_latency = max(self.stats.max_latency, result.latency)
+            self.stats._done.append(result.available_at)
+        if self.onboard:
+            self.vehicle.compute_load = self.compute.utilization(now)
+        return out
+
+    def _capture(self, now: float) -> None:
+        st = self.stats
+        st.captured += 1
+        ready = now + self.cam_cfg.pipeline_latency_ms / 1000
+        if self.link is not None:
+            delay = self.link.video_delay()
+            if delay is None:
+                st.lost_link += 1
+                return
+            ready += delay
+        if not self.compute.free(ready):
+            st.dropped_busy += 1  # the computer is still on an older frame: this one is skipped
+            return
+        v = self.vehicle
+        frame = self.camera.capture(v.sim.data, v.state, v.estimate)
+        st.last_blur_px = frame.blur_px
+        if self.link is not None:
+            frame.image, nbytes = self.link.compress(frame.image)
+            st.link_bytes += nbytes
+        done = self.compute.start(ready, self.compute.latency(self.WORKLOAD, frame.pixels))
+        obs = self.detector.observe(frame)
+        st.processed += 1
+        st.detections += obs is not None
+        heapq.heappush(self._pending, (done, next(self._tie), VisionResult(done, frame, obs)))
+
+
+class CommandChannel:
+    """Companion -> flight controller. Onboard: a UART (few ms). Ground: the radio link."""
+
+    def __init__(self, vehicle: Vehicle, onboard: bool, seed: int = 0) -> None:
+        self.vehicle = vehicle
+        self.onboard = onboard
+        self.link = None if onboard else Link(vehicle.cfg.link, seed + 11)
+        self.lost = 0
+        self._queue: list = []
+        self._tie = itertools.count()
+
+    def send(self, vx: float, vy: float, vz: float, yaw_rate: float = 0.0) -> None:
+        now = self.vehicle.state.time
+        if self.link is None:
+            delay = self.vehicle.cfg.link.fc_latency_ms / 1000
+        else:
+            if self.link.rng.random() < self.link.cfg.loss:
+                self.lost += 1
+                return
+            delay = self.link.command_delay()
+        heapq.heappush(self._queue, (now + delay, next(self._tie), (vx, vy, vz, yaw_rate)))
+
+    def update(self) -> None:
+        now = self.vehicle.state.time
+        while self._queue and self._queue[0][0] <= now:
+            _, _, cmd = heapq.heappop(self._queue)
+            self.vehicle.set_velocity(*cmd)

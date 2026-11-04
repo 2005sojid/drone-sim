@@ -1,4 +1,4 @@
-"""Command line: ``drone-sim fly | info | profiles | joystick``."""
+"""Command line: ``drone-sim fly | land | info | profiles | joystick``."""
 
 from __future__ import annotations
 
@@ -20,11 +20,16 @@ def _size(text: str) -> tuple[int, int]:
     return w, h
 
 
-def cmd_fly(args: argparse.Namespace) -> int:
-    from drone_sim.app.app import AppOptions, FlightApp
+def _wind(args: argparse.Namespace):
+    from drone_sim.physics.wind import WindConfig
+
+    gust = args.gust if args.gust is not None else 0.25 * args.wind
+    return WindConfig(speed_mps=args.wind, direction_deg=args.wind_dir, gust_mps=gust)
+
+
+def _describe(cfg) -> None:
     from drone_sim.calc import analyze
 
-    cfg = load_profile(args.profile)
     perf = analyze(cfg)
     print(
         f"{cfg.name}: {cfg.mass_kg * 1000:.0f} g, thrust/weight {perf.thrust_to_weight:.1f}, "
@@ -32,6 +37,12 @@ def cmd_fly(args: argparse.Namespace) -> int:
     )
     for w in perf.warnings:
         print(f"  ! {w}")
+
+
+def cmd_fly(args: argparse.Namespace) -> int:
+    from drone_sim.app.app import AppOptions, FlightApp
+
+    _describe(load_profile(args.profile))
     opts = AppOptions(
         profile=args.profile,
         input=args.input,
@@ -46,8 +57,79 @@ def cmd_fly(args: argparse.Namespace) -> int:
         record_fps=args.record_fps,
         record_scale=args.record_scale,
         screenshot=args.screenshot,
+        wind=_wind(args),
+        sensors=args.sensors,
+        seed=args.seed,
+        mission=args.app,
     )
     FlightApp(opts).run()
+    return 0
+
+
+def cmd_land(args: argparse.Namespace) -> int:
+    """Precision landing: one run in the window, or many headless runs with statistics."""
+    import numpy as np
+
+    from drone_sim.missions.precision_landing import run_landing
+    from drone_sim.vehicle import Vehicle
+
+    cfg = load_profile(args.profile)
+    _describe(cfg)
+    wind = _wind(args)
+    print(
+        f"wind {wind.speed_mps:.1f} m/s from {wind.direction_deg:.0f} deg, "
+        f"gusts {wind.gust_mps:.1f} m/s | sensors {args.sensors}"
+    )
+    if args.runs == 1 and (not args.headless or args.record):
+        from drone_sim.app.app import AppOptions, FlightApp
+
+        FlightApp(
+            AppOptions(
+                profile=args.profile,
+                input="keyboard",
+                size=args.size,
+                view=args.view,
+                headless=args.headless,
+                record=args.record,
+                record_fps=args.record_fps,
+                record_scale=args.record_scale,
+                wind=wind,
+                sensors=args.sensors,
+                seed=args.seed,
+                mission="precision-landing",
+                exit_when_done=True,
+                duration=args.max_time,
+            )
+        ).run()
+        return 0
+
+    reports = []
+    for i in range(args.runs):
+        seed = args.seed + i
+        vehicle = Vehicle(cfg, wind=wind, sensors=args.sensors, seed=seed)
+        r = run_landing(vehicle, seed=seed, max_time=args.max_time)
+        reports.append(r)
+        print(f"run {i + 1:3d} (seed {seed}): {r.summary()}")
+        if args.verbose:
+            for t, msg in r.log:
+                print(f"        {t:6.1f} s  {msg}")
+    if args.runs > 1:
+        errs = np.array([r.error_m for r in reports if r.landed])
+        ok = sum(r.success for r in reports)
+        print(f"\n{cfg.name}: {ok}/{len(reports)} landed within 25 cm", end="")
+        crashed = sum(r.phase.value == "CRASHED" for r in reports)
+        print(f", {crashed} crashed" if crashed else "")
+        if errs.size:
+            print(
+                f"  error  median {np.median(errs) * 100:.0f} cm, "
+                f"90 % within {np.percentile(errs, 90) * 100:.0f} cm, "
+                f"worst {errs.max() * 100:.0f} cm"
+            )
+        t = np.array([r.flight_time_s for r in reports])
+        print(
+            f"  time   mean {t.mean():.1f} s, energy mean "
+            f"{np.mean([r.energy_mah for r in reports]):.0f} mAh"
+        )
     return 0
 
 
@@ -109,6 +191,22 @@ def cmd_joystick(args: argparse.Namespace) -> int:
     return 0
 
 
+def _world_args(p: argparse.ArgumentParser) -> None:
+    g = p.add_argument_group("world")
+    g.add_argument("--wind", type=float, default=0.0, help="mean wind at 10 m height, m/s")
+    g.add_argument(
+        "--wind-dir", type=float, default=0.0, help="wind FROM, deg (0 = from +x, clockwise)"
+    )
+    g.add_argument("--gust", type=float, help="gust strength (std), m/s (default 25 %% of wind)")
+    g.add_argument(
+        "--sensors",
+        choices=["realistic", "ideal"],
+        default="realistic",
+        help="realistic: GPS/baro/flow errors; ideal: the FC knows the truth",
+    )
+    g.add_argument("--seed", type=int, default=0, help="random seed (wind, noise, link)")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="drone-sim", description="Hardware-agnostic quadcopter simulator."
@@ -134,7 +232,27 @@ def build_parser() -> argparse.ArgumentParser:
     fly.add_argument("--record-fps", type=int, default=15)
     fly.add_argument("--record-scale", type=float, default=0.5, help="frame scale for --record")
     fly.add_argument("--screenshot", help="save the final frame as PNG")
+    fly.add_argument(
+        "--app", choices=["precision-landing"], help="start an autonomous mission (or press G)"
+    )
+    _world_args(fly)
     fly.set_defaults(func=cmd_fly)
+
+    land = sub.add_parser(
+        "land", help="autonomous precision landing on the ArUco marker (CV + real timing)"
+    )
+    land.add_argument("profile", nargs="?", default=DEFAULT_PROFILE)
+    land.add_argument("--runs", type=int, default=1, help="N headless runs with statistics")
+    land.add_argument("--headless", action="store_true", help="no window")
+    land.add_argument("--max-time", type=float, default=150.0, help="give up after N seconds")
+    land.add_argument("--view", choices=["chase", "fpv", "pilot"], default="chase")
+    land.add_argument("--size", type=_size, default=(1280, 720))
+    land.add_argument("--record", help="save a GIF of the (single) run")
+    land.add_argument("--record-fps", type=int, default=15)
+    land.add_argument("--record-scale", type=float, default=0.5)
+    land.add_argument("-v", "--verbose", action="store_true", help="print each run's phase log")
+    _world_args(land)
+    land.set_defaults(func=cmd_land)
 
     info = sub.add_parser("info", help="thrust, hover throttle, flight time of a profile")
     info.add_argument("profiles", nargs="*", help="profile names or YAML paths (default: all)")

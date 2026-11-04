@@ -110,9 +110,11 @@ def analyze(cfg: DroneConfig) -> Performance:
 def format_report(cfg: DroneConfig, perf: Performance | None = None) -> str:
     perf = perf or analyze(cfg)
     lines = [f"{cfg.name}: {cfg.description}", "", "Mass breakdown"]
-    for name, grams in cfg.mass_breakdown_g():
-        lines.append(f"  {name:<44} {grams:7.1f} g")
-    lines.append(f"  {'TOTAL':<44} {perf.mass_kg * 1000:7.1f} g")
+    parts = cfg.mass_breakdown_g()
+    width = max(44, *(len(name) for name, _ in parts))
+    for name, grams in parts:
+        lines.append(f"  {name:<{width}} {grams:7.1f} g")
+    lines.append(f"  {'TOTAL':<{width}} {perf.mass_kg * 1000:7.1f} g")
     g_per_n = 1000 / G
     lines += [
         "",

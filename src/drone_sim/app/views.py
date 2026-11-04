@@ -15,6 +15,7 @@ import numpy as np
 
 from drone_sim.physics.scene import FPV_CAMERA
 from drone_sim.physics.world import DroneState
+from drone_sim.sensors.camera import close_renderer
 
 VIEWS = ("chase", "fpv", "pilot")
 PROP_GROUP = 1
@@ -36,7 +37,7 @@ class ViewRenderer:
         self._lookat = None
 
     def close(self) -> None:
-        self.renderer.close()
+        close_renderer(self.renderer)
 
     def reset_smoothing(self) -> None:
         self._yaw = None

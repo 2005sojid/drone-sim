@@ -7,9 +7,11 @@ collide with the world.
 
 from __future__ import annotations
 
+import functools
 import math
 import random
 
+import cv2
 import numpy as np
 
 from drone_sim.config import DroneConfig
@@ -17,6 +19,37 @@ from drone_sim.physics.airframe import Airframe
 
 DRONE_BODY = "drone"
 FPV_CAMERA = "fpv"
+DOWN_CAMERA = "down"
+
+# Precision-landing target: an ArUco marker on the second pad.
+ARUCO_DICT = cv2.aruco.DICT_4X4_50
+LANDING_TARGET_XY = (12.0, 8.0)
+LANDING_MARKER_ID = 0
+LANDING_MARKER_SIZE_M = 0.5  # black square edge; a white quiet zone is added around it
+_MARKER_CELLS = 6  # 4x4 bits + 1-cell black border on each side
+_MARGIN_CELLS = 1
+
+
+@functools.lru_cache(maxsize=1)
+def scene_assets() -> dict[str, bytes]:
+    """Textures generated at runtime (the ArUco marker), passed to MuJoCo as assets."""
+    dictionary = cv2.aruco.getPredefinedDictionary(ARUCO_DICT)
+    cell_px = 40
+    marker = cv2.aruco.generateImageMarker(dictionary, LANDING_MARKER_ID, _MARKER_CELLS * cell_px)
+    marker = cv2.copyMakeBorder(
+        marker, *(4 * [_MARGIN_CELLS * cell_px]), cv2.BORDER_CONSTANT, value=255
+    )
+    rgb = cv2.cvtColor(marker, cv2.COLOR_GRAY2RGB)
+    ok, png = cv2.imencode(".png", rgb)
+    assert ok
+    return {"aruco_landing.png": png.tobytes()}
+
+
+def landing_marker_half_extent() -> float:
+    """Half the side of the textured square, white margin included (m)."""
+    cells = _MARKER_CELLS + 2 * _MARGIN_CELLS
+    return LANDING_MARKER_SIZE_M * cells / _MARKER_CELLS / 2
+
 
 FRONT_RGBA = "0.90 0.25 0.20 1"
 REAR_RGBA = "0.18 0.18 0.20 1"
@@ -84,10 +117,19 @@ def _drone_xml(cfg: DroneConfig, af: Airframe, spawn: tuple[float, float, float]
             )
 
     cam = cfg.camera
+    # A forward camera sits on the nose; one tilted steeply down is mounted under the
+    # frame, otherwise half its picture would be the drone's own belly.
+    cam_pos = (0.0, 0.0, -hz - 0.002) if cam.tilt_deg <= -60 else (hx + 0.002, 0.0, hz * 0.4)
     parts.append(
-        f'<camera name="{FPV_CAMERA}" pos="{hx + 0.002:.5g} 0 {hz * 0.4:.5g}" '
+        f'<camera name="{FPV_CAMERA}" pos="{_f(cam_pos)}" '
         f'xyaxes="{_camera_axes(cam.tilt_deg)}" fovy="{cam.vertical_fov_deg:.4g}"/>'
     )
+    if cfg.down_camera is not None:
+        dc = cfg.down_camera
+        parts.append(
+            f'<camera name="{DOWN_CAMERA}" pos="0 0 {-hz - 0.002:.5g}" '
+            f'xyaxes="{_camera_axes(dc.tilt_deg)}" fovy="{dc.vertical_fov_deg:.4g}"/>'
+        )
     parts.append('<site name="imu" pos="0 0 0" size="0.002"/>')
     # Light that follows the drone and casts its shadow straight down: the best height cue.
     parts.append(
@@ -109,8 +151,18 @@ def _scenery_xml(seed: int = 7) -> str:
     rng = random.Random(seed)
     g: list[str] = []
 
-    # Landing pads with an "H".
-    for name, (px, py) in {"pad_home": (0.0, 0.0), "pad_b": (12.0, 8.0)}.items():
+    # Home pad with an "H"; the second pad carries the ArUco landing marker.
+    tx, ty = LANDING_TARGET_XY
+    g.append(
+        f'<geom name="pad_b" type="box" pos="{tx} {ty} 0.005" size="0.75 0.75 0.005" '
+        'rgba="0.95 0.55 0.10 1"/>'
+    )
+    m = landing_marker_half_extent()
+    g.append(
+        f'<geom name="aruco_marker" type="box" pos="{tx} {ty} 0.0105" '
+        f'size="{m:.4f} {m:.4f} 0.0005" material="aruco" contype="0" conaffinity="0"/>'
+    )
+    for name, (px, py) in {"pad_home": (0.0, 0.0)}.items():
         g.append(
             f'<geom name="{name}" type="box" pos="{px} {py} 0.005" size="0.75 0.75 0.005" '
             'rgba="0.95 0.55 0.10 1"/>'
@@ -197,6 +249,8 @@ def build_mjcf(cfg: DroneConfig, timestep: float = 0.002, spawn_xy=(0.0, 0.0)) -
              rgb2="0.38 0.50 0.30" mark="edge" markrgb="0.55 0.65 0.45" width="512" height="512"/>
     <material name="ground" texture="grid" texrepeat="0.5 0.5" texuniform="true"
               reflectance="0.0"/>
+    <texture name="aruco" type="2d" file="aruco_landing.png"/>
+    <material name="aruco" texture="aruco" specular="0.05" shininess="0.1"/>
   </asset>
   <worldbody>
     <light name="sky_fill" directional="true" castshadow="false" pos="0 0 50"

@@ -43,6 +43,7 @@ class GamepadInput(InputSource):
         pygame.CONTROLLER_BUTTON_RIGHTSHOULDER: Command.CAMERA,
         pygame.CONTROLLER_BUTTON_BACK: Command.RESET,
         pygame.CONTROLLER_BUTTON_START: Command.PAUSE,
+        pygame.CONTROLLER_BUTTON_LEFTSHOULDER: Command.MISSION,
     }
 
     def __init__(self, pad) -> None:

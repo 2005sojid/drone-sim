@@ -10,7 +10,11 @@ import numpy as np
 
 from drone_sim.fc.controller import FlightMode, Sticks
 from drone_sim.input.base import Command, FlightContext, InputSource
+from drone_sim.physics.wind import WindConfig
 from drone_sim.vehicle import Vehicle
+
+MISSIONS = ("precision-landing",)
+TAKEOVER = 0.3  # stick deflection that hands control back to the pilot
 
 
 @dataclass
@@ -29,6 +33,11 @@ class AppOptions:
     record_scale: float = 0.5
     screenshot: str | None = None  # save the last frame as PNG
     fps: int = 60
+    wind: WindConfig | None = None
+    sensors: str = "realistic"  # realistic | ideal
+    seed: int = 0
+    mission: str | None = None  # start this autonomous mission right away
+    exit_when_done: bool = False  # close the window once the mission has finished
 
 
 class FlightApp:
@@ -50,7 +59,7 @@ class FlightApp:
         pygame.display.set_caption(f"drone-sim - {opts.profile}")
         self.clock = pygame.time.Clock()
 
-        self.vehicle = Vehicle(opts.profile)
+        self.vehicle = Vehicle(opts.profile, wind=opts.wind, sensors=opts.sensors, seed=opts.seed)
         self.vehicle.fc.mode = opts.mode
         self.keyboard = KeyboardInput()
         self.sticks_source: InputSource = self._pick_input(opts, detect_devices, RcMap)
@@ -73,6 +82,13 @@ class FlightApp:
         self._sim_accum = 0.0
         self.sticks = Sticks(throttle=0.5)
         self.running = True
+        self.mission = None  # PrecisionLanding, while running and after it finished
+        self._mission_runs = 0
+        self._linger = 0.0
+        if opts.mission:
+            if opts.mission not in MISSIONS:
+                raise ValueError(f"unknown mission '{opts.mission}' (available: {MISSIONS})")
+            self._start_mission()
 
     # ---- setup -------------------------------------------------------------------------
     def _pick_input(self, opts, detect_devices, RcMap) -> InputSource:  # noqa: N803
@@ -121,7 +137,13 @@ class FlightApp:
             v.set_mode(FlightMode.ANGLE)
         elif cmd is Command.MODE_ALT_HOLD:
             v.set_mode(FlightMode.ALT_HOLD)
+        elif cmd is Command.MISSION:
+            if self.mission is not None and not self.mission.done:
+                self._stop_mission("stopped by pilot")
+            else:
+                self._start_mission()
         elif cmd is Command.RESET:
+            self._close_mission()
             v.reset()
             self.flight_time = 0.0
             for r in self._renderers.values():
@@ -132,6 +154,48 @@ class FlightApp:
             self.paused = not self.paused
         elif cmd is Command.HELP:
             self.show_help = not self.show_help
+
+    # ---- autonomous mission ------------------------------------------------------------
+    def _start_mission(self) -> None:
+        from drone_sim.companion.runtime import CommandChannel, VisionPipeline
+        from drone_sim.missions.precision_landing import PrecisionLanding
+
+        v = self.vehicle
+        if v.state.crashed:
+            v.fc.say("cannot start: crashed (press R)")
+            return
+        self._close_mission()
+        seed = self.opts.seed + 100 * self._mission_runs
+        try:
+            pipeline = VisionPipeline(v, seed=seed)
+        except ValueError as exc:
+            v.fc.say(str(exc))
+            return
+        channel = CommandChannel(v, pipeline.onboard, seed=seed)
+        self.mission = PrecisionLanding(v, pipeline, channel, seed=seed)
+        self._mission_runs += 1
+        v.fc.say(f"precision landing: CV {pipeline.where}")
+
+    def _stop_mission(self, why: str) -> None:
+        m = self.mission
+        if m is None or m.done:
+            return
+        m.cancel(why)
+        v = self.vehicle
+        if v.armed:
+            v.set_mode(FlightMode.ALT_HOLD)
+        v.fc.say(f"mission {why}: ALT_HOLD")
+
+    def _close_mission(self) -> None:
+        if self.mission is not None:
+            self.mission.vision.close()
+            self.mission = None
+
+    def _pilot_takes_over(self, sticks: Sticks) -> bool:
+        return (
+            max(abs(sticks.roll), abs(sticks.pitch), abs(sticks.yaw)) > TAKEOVER
+            or abs(sticks.throttle - 0.5) > TAKEOVER
+        )
 
     # ---- frame -------------------------------------------------------------------------
     def _context(self) -> FlightContext:
@@ -169,7 +233,30 @@ class FlightApp:
             self.screen.blit(pg.image.frombuffer(img.tobytes(), (w, h), "RGB"), (0, 0))
             inset_view = "fpv"
 
-        # Picture-in-picture of the other view, bottom right.
+        m = self.mission
+        if m is not None and m.vision.last_result is not None:
+            self.hud.draw_cv_inset(self.screen, m)
+        else:
+            self._inset(inset_view, w, h, dt)
+        self.hud.draw(
+            self.screen,
+            v,
+            self.sticks,
+            view=self.view,
+            input_name=self.sticks_source.describe(),
+            flight_time=self.flight_time,
+            fps=self.clock.get_fps() if not self.opts.headless else self.opts.fps,
+            show_help=self.show_help,
+            paused=self.paused,
+            hint=state.time < 30.0 and self.opts.script is None and m is None,
+        )
+        if m is not None:
+            self.hud.draw_mission(self.screen, m)
+
+    def _inset(self, inset_view: str, w: int, h: int, dt: float) -> None:
+        """Picture-in-picture of the other view, bottom right."""
+        pg, v = self.pg, self.vehicle
+        state = v.state
         iw = max(160, w // 4)
         if inset_view == "fpv":
             cw, ch = v.cfg.camera.resolution
@@ -182,19 +269,6 @@ class FlightApp:
         pg.draw.rect(self.screen, (220, 220, 230), (x - 1, y - 1, iw + 2, ih + 2), 1)
         label = "FPV camera" if inset_view == "fpv" else "chase"
         self.hud._text(self.screen, label, (x + 6, y + 4), (240, 240, 240), self.hud.f_small)
-
-        self.hud.draw(
-            self.screen,
-            v,
-            self.sticks,
-            view=self.view,
-            input_name=self.sticks_source.describe(),
-            flight_time=self.flight_time,
-            fps=self.clock.get_fps() if not self.opts.headless else self.opts.fps,
-            show_help=self.show_help,
-            paused=self.paused,
-            hint=state.time < 30.0 and self.opts.script is None,
-        )
 
     def _record(self, dt: float) -> None:
         if not self.opts.record:
@@ -222,14 +296,25 @@ class FlightApp:
                 for cmd in commands:
                     self._apply(cmd)
                 self.sticks = sticks
-                v.set_sticks(sticks)
+                m = self.mission
+                flying_mission = m is not None and not m.done
+                if flying_mission and self._pilot_takes_over(sticks):
+                    self._stop_mission("cancelled: pilot took over")
+                    flying_mission = False
+                if not flying_mission:
+                    v.set_sticks(sticks)
 
                 if not self.paused:
                     self._sim_accum += real_dt
                     n = int(self._sim_accum / v.dt)
                     if n:
                         self._sim_accum -= n * v.dt
-                        v.step(n)
+                        if flying_mission:
+                            for _ in range(n):
+                                m.update()
+                                v.step()
+                        else:
+                            v.step(n)
                         if v.armed and not v.fc.landed:
                             self.flight_time += n * v.dt
 
@@ -243,6 +328,10 @@ class FlightApp:
                 script = self.sticks_source
                 if getattr(script, "finished", False) and opts.duration is None:
                     self.running = False
+                if opts.exit_when_done and m is not None and m.done:
+                    self._linger += real_dt
+                    if self._linger > 2.5:  # show the result for a moment
+                        self.running = False
         finally:
             self._finish()
 
@@ -255,6 +344,9 @@ class FlightApp:
             save_frames(self.frames, self.opts.record, self.opts.record_fps)
         for r in self._renderers.values():
             r.close()
+        if self.mission is not None:
+            print(self.mission.report().summary())
+        self._close_mission()
         self.pg.quit()
 
 
