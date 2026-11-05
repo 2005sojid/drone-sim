@@ -290,7 +290,7 @@ class Hud:
         ui, v = self.ui, f.vehicle
         st, cfg = v.state, v.cfg
         w = surf.get_width()
-        rect = pygame.Rect(w - ui.px(M + COL), ui.px(M), ui.px(COL), ui.px(130))
+        rect = pygame.Rect(w - ui.px(M + COL), ui.px(M), ui.px(COL), ui.px(151))
         ui.card(surf, rect)
         x, right = rect.x + ui.px(PAD), rect.right - ui.px(PAD)
         y = rect.y + ui.px(12)
@@ -332,7 +332,27 @@ class Hud:
         if st.battery_current > 0.5 and v.fc.armed:
             mins = max(remaining_ah, 0) / st.battery_current * 60
             ui.text(surf, f"≈ {mins:.1f} min left", (right, y), 12, T.text2, anchor="topright")
+        y += ui.px(21)
+        self._temperatures(surf, st, (x, y), right)
         return rect.bottom
+
+    def _temperatures(self, surf, st, pos, right: int) -> None:
+        """Pack / hottest motor / hottest ESC, coloured by how close they are to damage."""
+        ui = self.ui
+        if not st.motor_ok.all():
+            out = np.flatnonzero(~st.motor_ok)
+            dead = " ".join(f"M{i + 1}" for i in out) if len(out) <= 2 else f"{len(out)} MOTORS"
+            ui.text(surf, f"{dead} OUT", (right, pos[1]), 12, T.red, "mono", 600, "topright")
+        x, y = pos
+        for name, temp, warm, hot in (
+            ("pack", st.battery_temp_c, 45.0, 60.0),
+            ("mot", float(np.max(st.motor_temp_c)), 90.0, 110.0),
+            ("esc", float(np.max(st.esc_temp_c)), 80.0, 100.0),
+        ):
+            color = T.text if temp < warm else (T.yellow if temp < hot else T.red)
+            r = ui.text(surf, f"{name} ", (x, y), 11, T.text3)
+            r = ui.text(surf, f"{temp:.0f}°", (r.right, y), 12, color, "mono")
+            x = r.right + ui.px(9)
 
     def _mission(self, surf, m, top: int) -> int:
         from drone_sim.missions.precision_landing import Phase

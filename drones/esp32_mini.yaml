@@ -1,7 +1,14 @@
-# Tiny brushed quad: a toy-drone frame (Eachine E010 / ESP-Drone class) whose stock board
-# is replaced by an ESP32-S3 running ESP-Drone or esp-fc.
+# Tiny brushed quad, Crazyflie / ESP-Drone class: 92 mm frame, 7x16 coreless motors and an
+# ESP32-S3 running ESP-Drone or esp-fc. Weight matters enormously here: 7x16 motors lift
+# ~35 g sensibly; at 40 g the calibrated model gives T/W ~1.5 and a minute of hover.
 # There is no room for an onboard CV computer: video goes to the PC over Wi-Fi,
 # CV runs on the PC and commands come back over the same link.
+#
+# Motors + props are calibrated on Bitcraze's Crazyflie 2.x thrust stand data (same 7x16
+# coreless motors, 45 mm props; tests/data/bench): power within ~5 % around this drone's
+# hover point (60-70 % PWM), but -17 % at 30 % PWM and +15-18 % at 87-94 % PWM (small props
+# lose efficiency at low rpm, which constant coefficients cannot follow).
+# See docs/propulsion-validation.md.
 
 name: esp32_mini
 description: 1S brushed micro quad, ESP32-S3 flight controller, CV on the PC over Wi-Fi
@@ -11,33 +18,39 @@ frame:
   motor_spacing_mm: 92
   body_size_mm: [45, 30, 12]
   leg_height_mm: 8
-  mass_g: 9
+  mass_g: 6                    # PCB / plastic frame + motor mounts
 
 motor:
   type: brushed               # 7x16 coreless
   kv: 14000
-  resistance_mohm: 1100
+  resistance_mohm: 1240       # winding + brushes + MOSFET + leads, from the bench data
   no_load_current_a: 0.08
   time_constant_ms: 25
-  mass_g: 2.6
+  mass_g: 2.7
   diameter_mm: 7
 
+esc:
+  name: MOSFET PWM drivers (on the ESP32 board)
+  loss_k: 0.0223              # fitted to the Crazyflie bench data
+
 propeller:
-  diameter_in: 1.8             # 46 mm
+  diameter_in: 1.77            # 45 mm (Crazyflie-type)
   pitch_in: 1.0
   blades: 2
-  mass_g: 0.4
+  mass_g: 0.3
+  ct: 0.1725                   # fitted to the bench data (25 C air)
+  cp: 0.1343
 
 battery:
   cells: 1
-  capacity_mah: 350
-  internal_resistance_mohm: 150
-  c_rating: 25
-  mass_g: 9
+  capacity_mah: 300
+  internal_resistance_mohm: 60  # small 1S pack incl. connector, as a charger measures it
+  c_rating: 30
+  mass_g: 8
 
 camera:                        # the ESP32-S3 has one camera port: mounted looking down
   name: OV2640 on ESP32-S3 (down, Wi-Fi stream)
-  mass_g: 3
+  mass_g: 2
   tilt_deg: -90
   fov_deg: 66
   resolution: [320, 240]
@@ -51,9 +64,9 @@ camera:                        # the ESP32-S3 has one camera port: mounted looki
 compute: null                  # no onboard CV, see header
 
 components:
-  - { name: ESP32-S3 board + IMU + MOSFETs, mass_g: 4, power_w: 0.6 }
-  - { name: flow deck (PMW3901 + VL53L1X), mass_g: 2, power_w: 0.3 }
-  - { name: wiring, mass_g: 1.5 }
+  - { name: ESP32-S3 board + IMU + MOSFETs, mass_g: 3.5, power_w: 0.6 }
+  - { name: flow deck (PMW3901 + VL53L1X), mass_g: 1.6, power_w: 0.3 }
+  - { name: wiring, mass_g: 1 }
 
 sensors:
   velocity_source: flow        # no GPS: optical flow + time-of-flight rangefinder

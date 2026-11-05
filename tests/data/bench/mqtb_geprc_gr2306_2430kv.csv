@@ -1,0 +1,55 @@
+# GepRC SpeedX GR2306 2450kv (tested 2430 kv, 33.9 g), 4S bench power supply.
+# Source: MiniQuadTestBench, https://www.miniquadtestbench.com/geprc-speedx-gr2306-2450kv.html
+# ESC: XRotor 40A, timing med-high, damped light. 100 % rows: "Avg Max" thrust/current/rpm, "Avg Min" voltage.
+# motor: kv=2430 mass_g=33.9 esc=XRotor 40A (BLHeli_S era, damped light)
+prop,throttle_pct,thrust_g,current_a,voltage_v,rpm
+HQ v1s 5x4x3,100,1412,36.16,15.55,32696
+HQ v1s 5x4.3x3,100,1519,41.9,15.46,31363
+HQ 5x4x3GF,100,1522,41.71,15.46,31354
+DAL Cyclone 5x4.5x3,100,1549,43.86,15.42,30719
+T-Motor 5.1x4.3x3,100,1549,46.33,15.38,30168
+Lumenier Buttercutter 5x5x3,100,1611,46.39,15.39,30284
+DAL Cyclone 5x4.6x3,100,1624,48.66,15.35,29630
+HQ v1s 5x5x3,100,1654,51.47,15.3,28830
+HQ 6x3.5,100,1764,49.56,15.33,29246
+KingKong 6x4,100,1913,53.92,15.26,28169
+HQ v1s 5x4x3,75,919,19.94,15.81,26213
+HQ 5x4x3GF,75,992,22.35,15.77,25670
+HQ v1s 5x4.3x3,75,1005,22.99,15.77,25512
+T-Motor 5.1x4.3x3,75,1013,24.66,15.74,24979
+DAL Cyclone 5x4.5x3,75,1026,23.78,15.75,25183
+Lumenier Buttercutter 5x5x3,75,1072,24.65,15.74,25032
+DAL Cyclone 5x4.6x3,75,1099,26.37,15.72,24501
+HQ v1s 5x5x3,75,1134,28.38,15.68,23975
+HQ 6x3.5,75,1190,26.51,15.71,24478
+KingKong 6x4,75,1291,29.1,15.67,23765
+HQ v1s 5x4x3,50,487,9.04,15.99,18964
+HQ 5x4x3GF,50,535,9.89,15.98,18684
+T-Motor 5.1x4.3x3,50,535,10.48,15.97,18444
+HQ v1s 5x4.3x3,50,538,10.2,15.98,18664
+DAL Cyclone 5x4.5x3,50,545,10.34,15.97,18504
+Lumenier Buttercutter 5x5x3,50,558,10.38,15.97,18483
+DAL Cyclone 5x4.6x3,50,590,11.13,15.96,18216
+HQ v1s 5x5x3,50,610,12,15.95,17753
+HQ 6x3.5,50,638,11.14,15.96,18171
+KingKong 6x4,50,667,12.1,15.95,17684
+HQ v1s 5x4x3,25,155,2.66,16.09,11003
+T-Motor 5.1x4.3x3,25,168,2.97,16.09,10870
+HQ v1s 5x4.3x3,25,177,2.97,16.09,10897
+DAL Cyclone 5x4.5x3,25,180,3.02,16.09,10896
+Lumenier Buttercutter 5x5x3,25,181,3,16.09,10911
+HQ 5x4x3GF,25,183,2.95,16.09,10893
+DAL Cyclone 5x4.6x3,25,195,3.12,16.09,10792
+HQ v1s 5x5x3,25,213,3.42,16.08,10678
+HQ 6x3.5,25,219,3.21,16.09,10777
+KingKong 6x4,25,225,3.38,16.08,10671
+HQ v1s 5x4x3,idle,39,0.86,16.12,5760
+T-Motor 5.1x4.3x3,idle,42,1,16.12,5745
+Lumenier Buttercutter 5x5x3,idle,45,0.96,16.13,5783
+DAL Cyclone 5x4.5x3,idle,46,0.93,16.12,5750
+HQ v1s 5x4.3x3,idle,46,0.86,16.12,5737
+HQ 5x4x3GF,idle,50,1.06,16.12,5759
+DAL Cyclone 5x4.6x3,idle,51,1.02,16.12,5739
+HQ 6x3.5,idle,55,1.03,16.12,5704
+HQ v1s 5x5x3,idle,56,1.04,16.12,5711
+KingKong 6x4,idle,59,1.1,16.12,5683

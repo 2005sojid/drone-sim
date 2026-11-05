@@ -2,6 +2,10 @@
 # Typical parts: 5" carbon frame, 2306 2450KV motors, 5.1x4.3x3 props, 4S LiPo,
 # F405 FC + 4-in-1 ESC stack, Raspberry Pi 5 + AI HAT+ (Hailo-8L, 13 TOPS).
 #
+# Motor + prop + ESC are calibrated on a bench test of a GepRC GR2306 2450KV with a
+# T-Motor 5.1x4.3x3 prop (MiniQuadTestBench, tests/data/bench): thrust, current and rpm at
+# 25-100 % throttle within ~4-7 %, see docs/propulsion-validation.md.
+#
 # Every number here is editable: change the motor or battery and run
 #   drone-sim info quad5_pi5_hailo
 # to see the new thrust-to-weight, hover throttle and flight time.
@@ -17,21 +21,29 @@ frame:
   mass_g: 130                  # plates + arms + standoffs + screws
 
 motor:
-  type: brushless
-  kv: 2450
-  resistance_mohm: 70          # winding + ESC
-  no_load_current_a: 1.2
+  type: brushless              # GepRC GR2306 2450KV (measured 2430 kv on the bench)
+  kv: 2430
+  resistance_mohm: 64          # winding + ESC + leads: from the full-throttle bench point
+  no_load_current_a: 1.0
   time_constant_ms: 15         # rpm response; small 5" motors are fast
-  mass_g: 32
+  mass_g: 34
   diameter_mm: 28
+  # max_current_a: not published for this motor; estimated from mass and resistance (~25 A).
+  # Put the datasheet value of your motor here: it sets how hot the motor runs.
+
+esc:
+  name: 4-in-1 45A (BLHeli_S / AM32 class)
+  current_a: 45
+  burst_a: 55
+  loss_k: 0.00499              # fitted to the same bench test (XRotor 40A, damped light)
 
 propeller:
   diameter_in: 5.1
   pitch_in: 4.3
   blades: 3
   mass_g: 4.5
-  # ct: 0.17                   # uncomment to use measured coefficients instead of estimates
-  # cp: 0.09
+  ct: 0.1738                   # fitted to the bench test (T-Motor T5143 tri-blade, 25 C air)
+  cp: 0.1022
 
 battery:
   cells: 4

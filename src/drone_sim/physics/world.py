@@ -13,16 +13,26 @@ from dataclasses import dataclass, field
 import mujoco
 import numpy as np
 
-from drone_sim.config import RHO_AIR, DroneConfig
+from drone_sim.config import DroneConfig, air_density
 from drone_sim.fastmath import clip
 from drone_sim.physics.airframe import Airframe
 from drone_sim.physics.battery import Battery
-from drone_sim.physics.propulsion import RotorModel, ground_effect_factor
+from drone_sim.physics.propulsion import (
+    RotorModel,
+    ground_effect_factor,
+    inflow_factors,
+    vortex_ring_severity,
+)
 from drone_sim.physics.scene import DRONE_BODY, build_mjcf, scene_assets
+from drone_sim.physics.thermal import PowertrainThermal, induced_velocity
 from drone_sim.physics.wind import Wind, WindConfig
 
 CRASH_SPEED_MPS = 3.5  # hitting anything faster than this breaks props
 FLIP_TIME_S = 0.5  # lying upside down this long counts as a crash
+VRS_THRUST_LOSS = 0.3  # mean thrust lost deep in the vortex ring state
+VRS_FLUCTUATION = 0.15  # and how much it flickers, per rotor (1 sigma)
+VRS_NOISE_TAU_S = 0.15
+BATTERY_WARN_C = (60.0, 75.0)
 
 
 @dataclass
@@ -50,6 +60,10 @@ class DroneState:
     crashed: bool
     crash_reason: str = ""
     wind: np.ndarray = field(default_factory=lambda: np.zeros(3))  # air velocity at the drone
+    battery_temp_c: float = 25.0
+    motor_temp_c: np.ndarray = field(default_factory=lambda: np.full(4, 25.0))
+    esc_temp_c: np.ndarray = field(default_factory=lambda: np.full(4, 25.0))
+    motor_ok: np.ndarray = field(default_factory=lambda: np.ones(4, dtype=bool))
     extras: dict = field(default_factory=dict)
 
     @property
@@ -81,13 +95,21 @@ class DroneSim:
         timestep: float = 0.002,
         wind: WindConfig | None = None,
         seed: int = 0,
+        ambient_c: float = 25.0,
     ) -> None:
         self.cfg = cfg
         self.dt = timestep
+        self.ambient_c = ambient_c
+        self.rho = air_density(ambient_c)
+        self.seed = seed
         self.airframe = Airframe.from_config(cfg)
-        self.rotors = RotorModel.from_config(cfg)
+        self.rotors = RotorModel.from_config(cfg, ambient_c)
         self.model = mujoco.MjModel.from_xml_string(build_mjcf(cfg, timestep), scene_assets())
-        self.wind = Wind(wind, seed=seed + 1)
+        self.wind_cfg = wind
+        # Induced velocity in hover: the scale of the vortex ring state.
+        self._v_hover = float(
+            induced_velocity(cfg.mass_kg * 9.81 / 4, math.pi * self.rotors.radius**2, self.rho)
+        )
         # Electronics draw. The Vehicle updates it from the onboard computer's actual load.
         self.avionics_power_w = cfg.avionics_power_w
         self.data = mujoco.MjData(self.model)
@@ -115,7 +137,11 @@ class DroneSim:
     def reset(self) -> None:
         mujoco.mj_resetData(self.model, self.data)
         mujoco.mj_forward(self.model, self.data)
-        self.battery = Battery(self.cfg.battery)
+        self.battery = Battery(self.cfg.battery, ambient_c=self.ambient_c)
+        self.thermal = PowertrainThermal(self.cfg, self.rotors, self.ambient_c)
+        self.events: list[tuple[float, str]] = []  # failures and warnings for the pilot
+        self._vrs_noise = np.zeros(4)
+        self.vrs = 0.0
         self.omega = np.zeros(4)
         self.throttle = np.zeros(4)
         self.thrusts = np.zeros(4)
@@ -124,7 +150,9 @@ class DroneSim:
         self._flipped_for = 0.0
         self._prev_speed = 0.0
         self._in_contact = self._touching()
-        self.wind.gust[:] = 0.0
+        # Random processes restart from the seed: a reset run repeats a fresh one exactly.
+        self.wind = Wind(self.wind_cfg, seed=self.seed + 1)
+        self._rng = np.random.default_rng(self.seed + 7)  # vortex-ring buffeting
         self._air = np.zeros(3)
 
     @property
@@ -135,28 +163,45 @@ class DroneSim:
     def step(self, throttle: np.ndarray) -> None:
         """Advance one timestep with ESC commands ``throttle`` (4 values, 0..1)."""
         u = np.zeros(4) if self.crashed else clip(np.asarray(throttle, float), 0.0, 1.0)
+        u = u * self.thermal.working  # a burned motor or a dead ESC does nothing
         self.throttle = u
         d, dt, rot = self.data, self.dt, self.rotors
 
-        voltage = self.battery.voltage
-        omega_ss = rot.steady_omega(u, voltage)
-        alpha = 1.0 - math.exp(-dt / rot.time_constant)
-        self.omega += (omega_ss - self.omega) * alpha
-
         R = d.xmat[self.body_id].reshape(3, 3)
         pos = d.xpos[self.body_id]
+        vel_w = self._linear_velocity_world()
+        # Aerodynamics depend on airspeed, not ground speed: in wind a hovering drone feels it.
+        self.wind.step(dt)
+        self._air = self.wind.velocity(pos[2] - self.airframe.rest_height)
+        v_b = R.T @ (vel_w - self._air)
+        airspeed = float(np.linalg.norm(v_b))
+
+        # Air through the rotor discs (body z is the rotor axis): + = from above (climbing).
+        kt_f, kq_f = inflow_factors(rot.advance_ratio_x(float(v_b[2]), self.omega))
+
+        voltage = self.battery.voltage
+        omega_ss = rot.steady_omega(u, voltage, kq_f)
+        alpha = 1.0 - math.exp(-dt / rot.time_constant)
+        self.omega += (omega_ss - self.omega) * alpha
 
         # Height of each rotor above the ground plane, for ground effect.
         motors_body = np.column_stack([self.airframe.motor_xy, np.zeros(4)])
         rotor_z = pos[2] + motors_body @ R[2, :]
-        thrust = rot.thrust(self.omega) * ground_effect_factor(rotor_z, rot.radius)
+        thrust = rot.thrust(self.omega) * kt_f * ground_effect_factor(rotor_z, rot.radius)
+        thrust *= self._vortex_ring(float(-v_b[2]), float(np.hypot(v_b[0], v_b[1])), dt)
         self.thrusts = thrust
-        q_drag = rot.drag_torque(self.omega)
+        q_drag = rot.drag_torque(self.omega) * kq_f
 
         motor_current = rot.current(u, voltage, self.omega)
-        battery_current = float(np.sum(u * motor_current))
+        battery_current = float(np.sum(rot.battery_current(u, voltage, self.omega)))
         battery_current += self.avionics_power_w / max(voltage, 1e-3)
-        self.battery.step(battery_current, dt)
+        was_hot = self.battery.temp_c
+        self.battery.step(battery_current, dt, airspeed=airspeed)
+        for limit in BATTERY_WARN_C:
+            if was_hot < limit <= self.battery.temp_c:
+                self._event(f"battery hot: {limit:.0f} C")
+        for text in self.thermal.step(dt, u, voltage, self.omega, motor_current, thrust, airspeed):
+            self._event(text)
 
         # Body-frame wrench.
         x, y = self.airframe.motor_xy[:, 0], self.airframe.motor_xy[:, 1]
@@ -168,12 +213,7 @@ class DroneSim:
                 np.sum(-self.airframe.spin_dirs * q_drag),
             ]
         )
-        vel_w = self._linear_velocity_world()
-        # Drag depends on airspeed, not ground speed: in wind a hovering drone feels drag.
-        self.wind.step(dt)
-        self._air = self.wind.velocity(pos[2] - self.airframe.rest_height)
-        v_b = R.T @ (vel_w - self._air)
-        drag_b = -0.5 * RHO_AIR * self._cda * v_b * np.abs(v_b)
+        drag_b = -0.5 * self.rho * self._cda * v_b * np.abs(v_b)
         drag_b[:2] -= self._rotor_drag * total * v_b[:2]
         force_b = np.array([0.0, 0.0, total]) + drag_b
 
@@ -183,6 +223,19 @@ class DroneSim:
         self._prev_speed = float(np.linalg.norm(vel_w))
         mujoco.mj_step(self.model, d)
         self._check_crash()
+
+    def _vortex_ring(self, descent: float, lateral: float, dt: float) -> np.ndarray:
+        """Per-rotor thrust multiplier in the vortex ring state: a loss plus buffeting."""
+        a = math.exp(-dt / VRS_NOISE_TAU_S)
+        self._vrs_noise = a * self._vrs_noise + math.sqrt(1 - a * a) * self._rng.standard_normal(4)
+        self.vrs = vortex_ring_severity(descent, lateral, self._v_hover)
+        if self.vrs <= 0.0:
+            return np.ones(4)
+        loss = self.vrs * (VRS_THRUST_LOSS + VRS_FLUCTUATION * self._vrs_noise)
+        return np.clip(1.0 - loss, 0.3, 1.1)
+
+    def _event(self, text: str) -> None:
+        self.events.append((self.time, text))
 
     # ---- helpers -----------------------------------------------------------------------
     def _linear_velocity_world(self) -> np.ndarray:
@@ -247,7 +300,7 @@ class DroneSim:
             altitude=float(pos[2] - self.airframe.rest_height),
             battery_voltage=v,
             battery_current=self.battery.current,
-            battery_soc=self.battery.soc,
+            battery_soc=self.battery.remaining_fraction,
             battery_used_mah=self.battery.used_mah,
             power_w=v * self.battery.current,
             motor_rpm=self.omega * 60 / (2 * math.pi),
@@ -257,4 +310,8 @@ class DroneSim:
             crashed=self.crashed,
             crash_reason=self.crash_reason,
             wind=self._air.copy(),
+            battery_temp_c=self.battery.temp_c,
+            motor_temp_c=self.thermal.motor_c.copy(),
+            esc_temp_c=self.thermal.esc_c.copy(),
+            motor_ok=self.thermal.working.copy(),
         )

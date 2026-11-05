@@ -49,6 +49,19 @@ controller gains (below).
 `Ct` and `Cp` are estimated from diameter, pitch and blade count when not given. If you
 have test-stand data, put the measured values in the profile.
 
+Two more effects, both measured (details and error tables in
+[propulsion-validation.md](propulsion-validation.md)):
+
+- **ESC losses at partial throttle**, `P = loss_k · V²/R · 2·sqrt(d(1 − d))` per motor. Without
+  them a 5" quad's hover power comes out 20–25 % too low, and its flight time too long.
+- **Inflow.** Air through the disc from above (climbing, or the axial part of the airflow
+  in forward flight) lowers thrust and torque with the advance ratio `J = V/(nD)`. This
+  is fitted to wind-tunnel data. Descending straight down near the hover induced velocity
+  puts the rotors into the **vortex ring state**: up to 30 % less thrust, uneven between
+  rotors (wobble). Moving sideways clears it.
+
+The shipped profiles are calibrated on bench tests of their motors and props.
+
 The same model, inverted, is used by the flight controller to turn "I want X newtons" into
 a throttle value. This is what PX4/ArduPilot call thrust linearisation.
 
@@ -57,14 +70,30 @@ a throttle value. This is what PX4/ArduPilot call thrust linearisation.
 [`physics/battery.py`](../src/drone_sim/physics/battery.py)
 
 ```
-V = cells · OCV(state of charge) − I · R_internal
+V = cells · OCV(state of charge) − I · R0 − V_rc          (V_rc: slow sag, τ = 20 s)
 ```
 
 `OCV` is a typical LiPo resting-voltage curve (4.2 V full, 3.3 V empty per cell). Current
-draw is the sum of `u · I_motor` over the motors (an ESC is a buck converter) plus the
-avionics: FC, receiver, camera and **the onboard computer**, from their `power_w`. Heavy
-throttle sags the voltage, which lowers the available thrust: you feel it in a punch-out
-and near the end of a pack.
+draw is the sum of `u · I_motor + ESC loss / V` over the motors (an ESC is a buck
+converter) plus the avionics: FC, receiver, camera and **the onboard computer**, from
+their `power_w`.
+
+Heavy throttle sags the voltage, which lowers the available thrust: you feel it in a
+punch-out and near the end of a pack. Sustained load sags it further (the RC term), and
+it recovers when you ease off. `R0` doubles towards empty and grows ~2.2× at 0 °C. The
+pack warms with I²R, so a cold pack sags hard at first and then less, and it gives less
+of its charge (85 % at 0 °C). Set the air temperature with `--temp`: it also sets the air
+density, so cold air gives a little more thrust.
+
+## 3b. Motor and ESC temperatures
+
+[`physics/thermal.py`](../src/drone_sim/physics/thermal.py)
+
+One lumped thermal node per motor and per ESC, heated by the same losses that the battery
+pays for and cooled by the prop wash. A motor at its rated current settles ~75 K above
+the air. At 180 °C a motor burns out; at 130 °C an ESC fails. Either way that rotor
+stops, the flight controller reports it, and the drone usually goes down, as it would in
+reality. The HUD shows pack, hottest motor and hottest ESC temperatures.
 
 ## 4. Aerodynamics
 
@@ -76,7 +105,8 @@ and near the end of a pack.
   flapping" drag is why a real quad drifts to a stop instead of gliding forever.
 - **Ground effect:** rotors close to the ground make more thrust
   (Cheeseman-Bennett, capped at +30 %). You can feel the cushion when landing.
-- **Drag uses airspeed, not ground speed.** That is how wind acts on the drone.
+- **Drag uses airspeed, not ground speed.** That is how wind acts on the drone. The same
+  airspeed, projected on the rotor axis, drives the inflow and vortex-ring effects above.
 
 ### Wind
 

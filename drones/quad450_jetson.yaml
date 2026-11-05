@@ -1,6 +1,13 @@
 # 450 mm quad: the classic "learn autonomy" platform (F450 / X500 class).
-# Typical parts: 450 mm frame, 2216 920KV motors, 10x4.5 props, 4S 5000 mAh,
-# Pixhawk-class FC, separate 30 A ESCs, NVIDIA Jetson Orin Nano Super.
+# Typical parts: 450 mm frame, T-Motor MN2212 780KV motors, 9.5x4.5 props, 4S 5000 mAh,
+# Pixhawk-class FC, separate 20-30 A ESCs, NVIDIA Jetson Orin Nano Super.
+#
+# Motor + prop are calibrated on T-Motor's own MN2212 KV780 + T9545 test table at 14.8 V
+# (tests/data/bench): thrust and power within ~1 %. That table's rpm column contradicts
+# the motor's datasheet resistance, so rpm was not used and the simulated rpm may be
+# ~35 % off; thrust, current and power are what was fitted. Medium confidence. Because
+# the rpm is high, the advance ratio is low: climb / descent / vortex-ring effects are
+# probably underestimated for this profile.
 
 name: quad450_jetson
 description: 450 mm 4S quad, Jetson Orin Nano Super, room for gimbal and sensors
@@ -13,21 +20,28 @@ frame:
   mass_g: 300
 
 motor:
-  type: brushless
-  kv: 920
-  resistance_mohm: 250          # incl. ESC + wiring losses; fits ~1.2 kg max thrust
-  no_load_current_a: 0.5
+  type: brushless              # T-Motor MN2212 V2.0 KV780
+  kv: 780
+  resistance_mohm: 188         # datasheet 173 mOhm winding + ~15 mOhm ESC and leads
+  no_load_current_a: 0.4
+  max_current_a: 13            # datasheet
   time_constant_ms: 40         # bigger props spin up slower
-  mass_g: 70
+  mass_g: 55
   diameter_mm: 28
 
+esc:
+  name: 30A BLHeli_S (separate, on the arms)
+  current_a: 30
+  burst_a: 40
+  loss_k: 0.00226              # fitted to T-Motor's test table
+
 propeller:
-  diameter_in: 10
+  diameter_in: 9.5              # T-Motor T9545
   pitch_in: 4.5
   blades: 2
-  mass_g: 12
-  ct: 0.11                     # APC-style 10x4.5 static data
-  cp: 0.047
+  mass_g: 10
+  ct: 0.0797                   # fitted to thrust + power (see header: not to rpm), 25 C air
+  cp: 0.0278
 
 battery:
   cells: 4

@@ -70,6 +70,7 @@ def cmd_fly(args: argparse.Namespace) -> int:
         wind=_wind(args),
         sensors=args.sensors,
         seed=args.seed,
+        ambient_c=args.temp,
         mission=args.app,
     )
     FlightApp(opts).run()
@@ -88,7 +89,7 @@ def cmd_land(args: argparse.Namespace) -> int:
     wind = _wind(args)
     print(
         f"wind {wind.speed_mps:.1f} m/s from {wind.direction_deg:.0f} deg, "
-        f"gusts {wind.gust_mps:.1f} m/s | sensors {args.sensors}"
+        f"gusts {wind.gust_mps:.1f} m/s | {args.temp:.0f} C | sensors {args.sensors}"
     )
     if args.runs == 1 and (not args.headless or args.record):
         from drone_sim.app.app import AppOptions, FlightApp
@@ -107,6 +108,7 @@ def cmd_land(args: argparse.Namespace) -> int:
                 wind=wind,
                 sensors=args.sensors,
                 seed=args.seed,
+                ambient_c=args.temp,
                 mission="precision-landing",
                 exit_when_done=True,
                 duration=args.max_time,
@@ -117,7 +119,7 @@ def cmd_land(args: argparse.Namespace) -> int:
     reports = []
     for i in range(args.runs):
         seed = args.seed + i
-        vehicle = Vehicle(cfg, wind=wind, sensors=args.sensors, seed=seed)
+        vehicle = Vehicle(cfg, wind=wind, sensors=args.sensors, seed=seed, ambient_c=args.temp)
         r = run_landing(vehicle, seed=seed, max_time=args.max_time)
         reports.append(r)
         print(f"run {i + 1:3d} (seed {seed}): {r.summary()}")
@@ -151,7 +153,7 @@ def cmd_info(args: argparse.Namespace) -> int:
     for i, name in enumerate(names):
         if i:
             print("\n" + "-" * 72 + "\n")
-        print(format_report(load_profile(name)))
+        print(format_report(load_profile(name), ambient_c=args.temp))
     return 0
 
 
@@ -216,6 +218,16 @@ def _world_args(p: argparse.ArgumentParser) -> None:
         help="realistic: GPS/baro/flow errors; ideal: the FC knows the truth",
     )
     g.add_argument("--seed", type=int, default=0, help="random seed (wind, noise, link)")
+    _temp_arg(g)
+
+
+def _temp_arg(g) -> None:
+    g.add_argument(
+        "--temp",
+        type=float,
+        default=25.0,
+        help="air temperature, C (cold packs sag more; hot air cools motors worse)",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -271,6 +283,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     info = sub.add_parser("info", help="thrust, hover throttle, flight time of a profile")
     info.add_argument("profiles", nargs="*", help="profile names or YAML paths (default: all)")
+    _temp_arg(info)
     info.set_defaults(func=cmd_info)
 
     prof = sub.add_parser("profiles", help="list shipped drone profiles")

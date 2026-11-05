@@ -16,6 +16,13 @@ import yaml
 INCH = 0.0254
 G = 9.81
 RHO_AIR = 1.225  # kg/m^3, sea level, 15 C
+DEFAULT_AMBIENT_C = 25.0  # the simulator's default air temperature (and the bench data's)
+
+
+def air_density(temp_c: float = DEFAULT_AMBIENT_C, pressure_pa: float = 101325.0) -> float:
+    """Dry air, ideal gas: 1.225 kg/m^3 at 15 C, 1.184 at 25 C, 1.39 at -20 C."""
+    return pressure_pa / (287.05 * (temp_c + 273.15))
+
 
 # Repository-level folder with the shipped profiles (src/drone_sim/../../drones).
 PROFILES_DIR = Path(__file__).resolve().parents[2] / "drones"
@@ -70,12 +77,26 @@ class PropellerConfig:
 @dataclass(frozen=True)
 class MotorConfig:
     kv: float  # rpm per volt
-    resistance_mohm: float  # winding + ESC resistance
+    resistance_mohm: float  # winding + ESC + wiring (what a full-throttle bench test sees)
     no_load_current_a: float
     time_constant_ms: float  # how fast rpm follows a throttle change
     mass_g: float
-    type: str = "brushless"  # "brushless" or "brushed": same DC-motor maths, cosmetic label
+    type: str = "brushless"  # "brushless" or "brushed" (sets the default driver losses)
     diameter_mm: float | None = None  # visual only
+    # Datasheet maximum (continuous) current. Sets the thermal model: at this current the
+    # motor settles ~75 K above ambient. Estimated from mass and resistance when omitted.
+    max_current_a: float | None = None
+
+    @property
+    def brushed(self) -> bool:
+        return self.type == "brushed"
+
+    @property
+    def rated_current_a(self) -> float:
+        """Datasheet max current, or an estimate (~1.2 W of copper loss per gram)."""
+        if self.max_current_a is not None:
+            return self.max_current_a
+        return math.sqrt(1.2 * self.mass_g / max(self.resistance, 1e-3))
 
     @property
     def kv_rad(self) -> float:
@@ -89,6 +110,32 @@ class MotorConfig:
     @property
     def time_constant(self) -> float:
         return self.time_constant_ms / 1000.0
+
+
+@dataclass(frozen=True)
+class ESCConfig:
+    """The speed controllers (or, for brushed motors, the MOSFET drivers).
+
+    ``loss_k`` scales the switching / current-ripple losses that a real ESC and motor have at
+    partial throttle (they vanish at 100 % duty), per motor:
+
+        P = loss_k * V^2 / R * 2 sqrt(d (1 - d))       (R = motor.resistance_mohm)
+
+    Current ripple goes as ``V / L`` and a motor's inductance as its resistance, so the loss
+    scales with ``V^2 / R``: a 6S build with a lower-kv motor loses about what a 4S one does.
+    Bench fits (docs/propulsion-validation.md): 0.002-0.009 for brushless ESCs, ~0.02 for a
+    brushed MOSFET driver. Leave it out for the default (0.0045 / 0.02); 0 = ideal ESC.
+    """
+
+    name: str = "ESC"
+    current_a: float | None = None  # continuous rating per motor (datasheet)
+    burst_a: float | None = None  # short burst rating (~10 s)
+    loss_k: float | None = None
+
+    def loss_coefficient(self, brushed: bool) -> float:
+        if self.loss_k is not None:
+            return self.loss_k
+        return 0.02 if brushed else 0.0045
 
 
 @dataclass(frozen=True)
@@ -226,6 +273,7 @@ class DroneConfig:
     components: tuple[ComponentConfig, ...]
     fc: FlightControllerConfig
     down_camera: CameraConfig | None = None
+    esc: ESCConfig = field(default_factory=ESCConfig)
     sensors: SensorsConfig = field(default_factory=SensorsConfig)
     link: LinkConfig = field(default_factory=LinkConfig)
     ground_station: ComputeConfig = GROUND_STATION
@@ -337,6 +385,19 @@ def parse_profile(raw: dict[str, Any], source: Path | None = None) -> DroneConfi
         time_constant_ms=motor.time_constant_ms,
     )
 
+    if motor.type not in ("brushless", "brushed"):
+        raise ConfigError(f"{where} [motor]: type must be 'brushless' or 'brushed'")
+    if motor.max_current_a is not None:
+        _positive(f"{where} [motor]", max_current_a=motor.max_current_a)
+
+    esc = _build(ESCConfig, raw.get("esc", {}) or {}, f"{where} [esc]")
+    for key in ("current_a", "burst_a"):
+        value = getattr(esc, key)
+        if value is not None and not value > 0:
+            raise ConfigError(f"{where} [esc]: '{key}' must be > 0, got {value!r}")
+    if esc.loss_k is not None and not esc.loss_k >= 0:
+        raise ConfigError(f"{where} [esc]: 'loss_k' must be >= 0, got {esc.loss_k!r}")
+
     battery = _build(BatteryConfig, _section(raw, "battery", where), f"{where} [battery]")
     _positive(f"{where} [battery]", cells=battery.cells, capacity_mah=battery.capacity_mah)
 
@@ -396,6 +457,7 @@ def parse_profile(raw: dict[str, Any], source: Path | None = None) -> DroneConfi
         components=components,
         fc=fc,
         down_camera=down_camera,
+        esc=esc,
         sensors=sensors,
         link=link,
         ground_station=ground,

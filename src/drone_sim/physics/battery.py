@@ -1,30 +1,83 @@
-"""LiPo battery: open-circuit voltage curve + internal resistance (voltage sag)."""
+"""LiPo battery: open-circuit voltage curve + a Thevenin equivalent circuit + temperature.
+
+    V = OCV(SoC) - I * R0 - V_rc,       dV_rc/dt = (I * R1 - V_rc) / tau
+
+* ``R0`` is the pack resistance a charger reports (``internal_resistance_mohm``): the
+  instant sag. ``R1`` / ``tau`` add the slower sag a pack shows under sustained load,
+  which recovers when the load drops (typical LiPo equivalent-circuit values:
+  R1 ~ 0.5 R0, tau ~ 20 s).
+* Resistance rises near empty (below ~25 % SoC) and in the cold. Lithium cells follow an
+  Arrhenius law; ~2x from 25 C to 0 C is typical of LiPo packs.
+* The pack heats with I^2 R and cools to the air (better in flight). A cold pack sags more,
+  warms up and then sags less, as pilots know; above ~60 C a LiPo is being damaged.
+* A cold pack also gives less of its charge: ~85 % at 0 C, ~70 % at -20 C (typical LiPo
+  datasheet curves), by the pack's own temperature, which self-heating raises in flight.
+* Past empty the voltage collapses (over-discharge: the cells are being damaged).
+
+The numbers are typical values, not one specific pack: replace ``internal_resistance_mohm``
+with what your charger measures for the best match.
+"""
 
 from __future__ import annotations
+
+import math
 
 import numpy as np
 
 from drone_sim.config import BatteryConfig
 from drone_sim.fastmath import clamp
 
-# Resting LiPo cell voltage vs state of charge. Typical curve, good enough for flight-time
-# estimates; real packs differ by a few percent.
-_SOC = np.array([0.0, 0.05, 0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80, 0.90, 1.00])
-_OCV = np.array([3.30, 3.50, 3.60, 3.68, 3.73, 3.77, 3.80, 3.85, 3.92, 4.00, 4.08, 4.20])
+# Resting LiPo cell voltage vs state of charge. Typical curve; real packs differ by a few
+# percent.
+# Below 0: over-discharge, where the voltage collapses.
+_SOC = np.array([-0.05, 0.0, 0.05, 0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80, 0.90, 1.00])
+_OCV = np.array([2.70, 3.30, 3.50, 3.60, 3.68, 3.73, 3.77, 3.80, 3.85, 3.92, 4.00, 4.08, 4.20])
+SOC_MIN = -0.05
 
-CELL_EMPTY_V = 3.5  # under-load voltage at which a pilot should land
+CELL_EMPTY_V = 3.5  # under-load voltage at which a pilot should start landing
+CELL_CUTOFF_V = 3.3  # under load: the voltage is about to collapse, land now
+CELL_FLOOR_V = 2.5  # the terminal voltage never reads lower (a collapsed pack)
+R1_RATIO = 0.5  # slow (diffusion) resistance relative to R0
+TAU_S = 20.0  # its time constant
+ARRHENIUS_K = 2500.0  # activation energy / R, kelvin: ~2.2x resistance at 0 C vs 25 C
+REF_C = 25.0
+HEAT_CAPACITY = 1000.0  # J / (kg K), LiPo pouch cells
+HOT_C = 60.0  # above this the pack is being damaged
 
 
 def cell_ocv(soc: float) -> float:
-    return float(np.interp(clamp(soc, 0.0, 1.0), _SOC, _OCV))
+    return float(np.interp(clamp(soc, SOC_MIN, 1.0), _SOC, _OCV))
+
+
+def capacity_factor(temp_c: float) -> float:
+    """Share of the rated capacity a pack at ``temp_c`` delivers (1 at 20 C and above)."""
+    return clamp(1.0 - 0.0075 * (20.0 - temp_c), 0.6, 1.0)
+
+
+def resistance_scale(soc: float, temp_c: float) -> float:
+    """How much higher the resistance is than at 25 C and mid charge."""
+    low = max(0.0, 0.25 - soc) / 0.25
+    t = math.exp(ARRHENIUS_K * (1.0 / (temp_c + 273.15) - 1.0 / (REF_C + 273.15)))
+    return (1.0 + low * low) * t
 
 
 class Battery:
-    def __init__(self, cfg: BatteryConfig, soc: float = 1.0) -> None:
+    def __init__(self, cfg: BatteryConfig, soc: float = 1.0, ambient_c: float = REF_C) -> None:
         self.cfg = cfg
         self.soc = soc
-        self.current = 0.0  # A, smoothed, the value the voltage sag is computed from
+        self.ambient_c = ambient_c
+        self.temp_c = ambient_c
+        self.current = 0.0  # A, smoothed: the value the voltage sag is computed from
         self.used_mah = 0.0
+        self.v_rc = 0.0  # V, the slow part of the sag
+        self.max_temp_c = ambient_c
+        mass = cfg.mass_g / 1000.0
+        self._heat_capacity = max(mass, 0.005) * HEAT_CAPACITY
+        self._cooling = 0.05 + 1.5 * mass  # W/K in still air; airflow adds to it
+
+    @property
+    def r0(self) -> float:
+        return self.cfg.internal_resistance_mohm / 1000.0 * resistance_scale(self.soc, self.temp_c)
 
     @property
     def open_circuit_voltage(self) -> float:
@@ -32,8 +85,8 @@ class Battery:
 
     @property
     def voltage(self) -> float:
-        sag = self.current * self.cfg.internal_resistance_mohm / 1000.0
-        return max(self.open_circuit_voltage - sag, self.cfg.cells * 2.5)
+        sag = self.current * self.r0 + self.v_rc
+        return max(self.open_circuit_voltage - sag, self.cfg.cells * CELL_FLOOR_V)
 
     @property
     def cell_voltage(self) -> float:
@@ -41,12 +94,32 @@ class Battery:
 
     @property
     def remaining_fraction(self) -> float:
-        return self.soc
+        return max(self.soc, 0.0)
 
-    def step(self, current: float, dt: float, smoothing_s: float = 0.01) -> None:
+    @property
+    def c_rate(self) -> float:
+        """Current in multiples of the capacity (a 1500 mAh pack at 30 A runs at 20 C)."""
+        return self.current / max(self.cfg.capacity_ah, 1e-6)
+
+    def step(
+        self, current: float, dt: float, smoothing_s: float = 0.01, airspeed: float = 0.0
+    ) -> None:
         current = max(current, 0.0)
         alpha = min(dt / smoothing_s, 1.0)
         self.current += (current - self.current) * alpha
+        r0 = self.r0
+        r1 = R1_RATIO * r0
+        self.v_rc += (current * r1 - self.v_rc) * (1.0 - math.exp(-dt / TAU_S))
+        # Heat: instant I^2 R0 plus what the slow branch dissipates (never more than the
+        # voltage actually lost, when the collapse floor is active).
+        heat = current * current * r0 + self.v_rc * self.v_rc / max(r1, 1e-9)
+        floor_drop = max(self.open_circuit_voltage - self.cfg.cells * CELL_FLOOR_V, 0.0)
+        if current * r0 + self.v_rc > floor_drop:
+            heat = min(heat, current * floor_drop)
+        cooling = self._cooling * (1.0 + 0.15 * airspeed)
+        self.temp_c += (heat - cooling * (self.temp_c - self.ambient_c)) / self._heat_capacity * dt
+        self.max_temp_c = max(self.max_temp_c, self.temp_c)
         drawn_ah = current * dt / 3600.0
         self.used_mah += drawn_ah * 1000.0
-        self.soc = max(self.soc - drawn_ah / self.cfg.capacity_ah, 0.0)
+        usable_ah = self.cfg.capacity_ah * capacity_factor(self.temp_c)
+        self.soc = max(self.soc - drawn_ah / usable_ah, SOC_MIN)

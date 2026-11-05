@@ -23,8 +23,9 @@ from vendor pages and reviews; check before buying.</sub>
 ## Mass matters more than power (on a big drone)
 
 A 5" quad hovers on roughly 100–200 W. A 10 W computer is a rounding error there, but every
-extra 100 g costs noticeable flight time. On a 40 g micro it is the other way round: hover
-takes 5–6 W, so even 1 W of electronics is a fifth of the budget. Run
+extra 100 g costs noticeable flight time. On a 35 g micro it is the other way round: hover
+takes ~9 W, so 1.3 W of electronics is a seventh of the budget, and every gram counts:
+7x16 motors lift ~35 g sensibly, at 40 g there is almost no margin left. Run
 `drone-sim info <profile>` to see the split: the "avionics + compute power" line shows the
 share of hover power.
 
@@ -32,7 +33,7 @@ share of hover power.
 
 | Class | Typical setup | Can carry | CV |
 |---|---|---|---|
-| Micro, 1S brushed (`esp32_mini`) | toy frame + ESP32-S3 + 716 motors | ~10 g | off-board: video to a PC over Wi-Fi, commands back |
+| Micro, 1S brushed (`esp32_mini`) | Crazyflie-class 92 mm frame + ESP32-S3 + 7x16 motors | ~10 g | off-board: video to a PC over Wi-Fi, commands back |
 | 5"–7" 4S/6S (`quad5_pi5_hailo`) | F405/H743 FC + 4-in-1 ESC + Pi 5 + Hailo | 150–300 g | onboard YOLO at 20–30 FPS |
 | 450 mm 4S (`quad450_jetson`) | Pixhawk-class FC + Jetson + gimbal | 500 g+ | onboard, heavy models, stabilised camera |
 

@@ -41,6 +41,7 @@ class AppOptions:
     wind: WindConfig | None = None
     sensors: str = "realistic"  # realistic | ideal
     seed: int = 0
+    ambient_c: float = 25.0  # air temperature: battery sag, motor / ESC cooling
     mission: str | None = None  # start this autonomous mission right away
     exit_when_done: bool = False  # close the window once the mission has finished
 
@@ -75,7 +76,13 @@ class FlightApp:
         pygame.display.set_caption(f"drone-sim - {opts.profile}")
         self.clock = pygame.time.Clock()
 
-        self.vehicle = Vehicle(opts.profile, wind=opts.wind, sensors=opts.sensors, seed=opts.seed)
+        self.vehicle = Vehicle(
+            opts.profile,
+            wind=opts.wind,
+            sensors=opts.sensors,
+            seed=opts.seed,
+            ambient_c=opts.ambient_c,
+        )
         self.vehicle.fc.mode = opts.mode
         self.keyboard = KeyboardInput()
         self.sticks_source: InputSource = self._pick_input(opts, detect_devices, RcMap)

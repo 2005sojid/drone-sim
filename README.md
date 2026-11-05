@@ -28,10 +28,13 @@ a Pixhawk, an F405 board or an ESP32.
 
 ## Features
 
-- **Physics from the parts list.** DC motor model (KV, winding resistance, no-load
-  current), propeller thrust/power coefficients, LiPo voltage curve with internal
-  resistance, rotor and body drag, ground effect, motor spin-up lag. Rigid body and
-  contacts by [MuJoCo](https://mujoco.org).
+- **Physics from the parts list, checked against bench data.** DC motor model (KV,
+  winding resistance, no-load current) with ESC losses at partial throttle, propeller
+  thrust/power coefficients with inflow (climb, descent, vortex ring state), LiPo with
+  dynamic sag and temperature, motor / ESC / pack heating with burn-outs, rotor and body
+  drag, ground effect, motor spin-up lag. The shipped profiles are calibrated on bench
+  tests of their motors and props: [how close they are](docs/propulsion-validation.md).
+  Rigid body and contacts by [MuJoCo](https://mujoco.org).
 - **Built-in flight controller** with the same cascade as Betaflight / PX4 / ArduPilot
   (angle → rate → torque → mixer). Modes `ANGLE`, `ALT_HOLD` and `GUIDED` (velocity
   setpoints from a companion computer). Auto takeoff and landing, PX4-style landing
@@ -59,8 +62,10 @@ a Pixhawk, an F405 board or an ESP32.
   it only runs slower than real time (shown in the HUD).
   [Details](docs/performance.md).
 - **Performance calculator:** `drone-sim info` prints mass breakdown, thrust-to-weight,
-  hover throttle and current, compute share of the power budget, flight time and warnings.
-- Runs natively on **Windows**, Linux and macOS. 150+ tests, CI on every push.
+  hover throttle and current, ESC losses, compute share of the power budget, flight time
+  (a hover flown with the battery model), motor / ESC / pack temperatures, and warnings
+  when a motor, ESC or pack is over its rating. `--temp 0` for a winter day.
+- Runs natively on **Windows**, Linux and macOS. 170+ tests, CI on every push.
 
 <table>
 <tr>
@@ -132,20 +137,22 @@ hover), as in ArduPilot's Stabilize: you manage height yourself.
 
 | Profile | What it is | Mass | Thrust/weight | Hover | Flight time |
 |---|---|---:|---:|---:|---:|
-| `esp32_mini` | 1S brushed micro, ESP32-S3 FC + optical flow, CV on the PC over Wi-Fi | 41 g | 1.9 | 68 % | ~9 min |
-| `quad5_pi5_hailo` | 5" 4S, Raspberry Pi 5 + Hailo-8L for onboard YOLO, GPS | 677 g | 7.2 | 30 % | ~12 min |
-| `quad450_jetson` | 450 mm 4S, Jetson Orin Nano Super, GPS + lidar, room for a gimbal | 1664 g | 3.1 | 50 % | ~15 min |
+| `esp32_mini` | 1S brushed micro, ESP32-S3 FC + optical flow, CV on the PC over Wi-Fi | 34 g | 2.1 | 63 % | ~5.7 min |
+| `quad5_pi5_hailo` | 5" 4S, Raspberry Pi 5 + Hailo-8L for onboard YOLO, GPS | 685 g | 7.2 | 31 % | ~8.4 min |
+| `quad450_jetson` | 450 mm 4S, Jetson Orin Nano Super, GPS + lidar, room for a gimbal | 1596 g | 2.6 | 63 % | ~17.6 min |
 
-<sub>Hover flight time using 80 % of the battery. Estimates: real numbers depend on the exact
-parts and typically land within ±20 %.</sub>
+<sub>Hover until 20 % charge is left (or a cell sags below 3.3 V), at 25 °C. Motors and props
+are calibrated on bench data, hover power within ~5 % of it; your pack's real capacity
+adds its own ±5–10 %. [Details](docs/propulsion-validation.md).</sub>
 
 ## Describe your own drone
 
 Copy a profile from [`drones/`](drones) and edit it. Every field is a real part:
 
 ```yaml
-motor:     { kv: 2450, resistance_mohm: 70, no_load_current_a: 1.2, time_constant_ms: 15, mass_g: 32 }
-propeller: { diameter_in: 5.1, pitch_in: 4.3, blades: 3, mass_g: 4.5 }   # ct/cp optional
+motor:     { kv: 2430, resistance_mohm: 64, no_load_current_a: 1.0, time_constant_ms: 15, mass_g: 34 }
+esc:       { name: 4-in-1 45A, current_a: 45, burst_a: 55 }   # loss_k: from a bench test, optional
+propeller: { diameter_in: 5.1, pitch_in: 4.3, blades: 3, mass_g: 4.5 }   # ct/cp: from a bench test
 battery:   { cells: 4, capacity_mah: 2200, internal_resistance_mohm: 20, c_rating: 75, mass_g: 235 }
 compute:   { name: Raspberry Pi 5 + AI HAT+ (Hailo-8L), mass_g: 85, power_w: 9.0, idle_power_w: 3.5,
              benchmarks: { aruco_vga_ms: 8, yolo11n_640_ms: 30 } }
@@ -157,16 +164,23 @@ link:      { type: wifi, video_latency_ms: 80, loss: 0.02, jpeg_quality: 60 }   
 
 ```text
 $ drone-sim info my_drone.yaml
-  max thrust per motor         1211 g   (26,810 rpm)
-  thrust-to-weight             7.20
-  hover throttle                 30 %   (9,994 rpm)
-  hover current / power         8.5 A  / 128 W
-  avionics + compute power     11.6 W   (9 % of hover power)
-  hover flight time            12.4 min
+  max thrust per motor         1231 g   (27,391 rpm)
+  thrust-to-weight             7.19
+  hover throttle                 31 %   (10,216 rpm)
+  hover current / power        12.7 A  / 190 W   (3.6 g/W)
+    of which ESC + iron        64.3 W   (partial-throttle losses)
+  avionics + compute power     12.4 W   (7 % of hover power)
+  full-throttle current         154 A   (38.3 A per motor)
+  hover flight time             8.4 min   (until 20% reserve reached)
+
+Temperatures
+  long hover                motor 66 C, ESC 53 C, pack 31 C at landing
+  sustained full throttle   settles at motor 174 C, ESC 77 C
 ```
 
-Have motor test-stand data? Put measured `ct` / `cp` for your prop in the profile and the
-estimates are replaced by your numbers.
+Have motor test-stand data? Put measured `ct` / `cp` for your prop and `esc: loss_k` in the
+profile and the estimates are replaced by your numbers:
+[how to calibrate](docs/propulsion-validation.md#how-to-calibrate-your-own-parts).
 
 ## Architecture
 
@@ -181,7 +195,7 @@ estimates are replaced by your numbers.
  ┌──────── Vehicle  (arm, takeoff, land, modes, sticks, velocity, state / estimate) ────────┐
  │  FlightController: ANGLE / ALT_HOLD / GUIDED → attitude → rate → torque → Mixer          │
  │  StateEstimator: GPS / flow / baro / rangefinder / attitude errors  (the FC sees this)   │
- │  DroneSim: DC motor + prop · battery · drag on airspeed · wind · ground effect · crashes │
+ │  DroneSim: motor + ESC + prop · battery · heat · inflow · airspeed drag · wind · crashes │
  │            MuJoCo rigid body + contacts + offscreen rendering                            │
  └───────────────────────────────────────────────────────────────────────────────────────────┘
             ▲
@@ -206,18 +220,20 @@ Details, equations and design choices: [docs/how-it-works.md](docs/how-it-works.
 - Sensor errors are modelled at the output of the estimator (what an EKF would deliver),
   not as raw IMU/GPS samples run through a real EKF. Vibration, magnetometer interference
   and GPS multipath are not modelled.
-- Propeller coefficients are estimated from diameter, pitch and blade count unless you
-  supply measured ones; motor model is first-order DC.
+- Propulsion is calibrated on bench data for the shipped profiles only. Your own parts
+  use estimated prop coefficients and a default ESC loss (±15–20 % hover power) until you
+  add measured ones. Constant prop coefficients miss the low-rpm efficiency loss of tiny
+  props; translational lift is not modelled. Battery: no ageing. Temperatures are lumped
+  estimates (±20 K).
 - Compute timing comes from published benchmarks, scaled by pixel count. Thermal
   throttling and CPU contention with other processes are not modelled.
-- Lighting is fixed (no sun glare, no dusk); wind does not interact with obstacles; no
-  battery temperature effects.
+- Lighting is fixed (no sun glare, no dusk); wind does not interact with obstacles.
 
 ## Development
 
 ```powershell
 pip install -e ".[dev]"
-pytest              # 150+ tests: models, controller, sensors, CV, HUD, full landings per profile
+pytest              # 170+ tests: models, controller, sensors, CV, HUD, full landings per profile
 ruff check src tests
 ```
 

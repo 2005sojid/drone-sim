@@ -87,7 +87,7 @@ real drones:
    of tilt. A downward camera tilts with the drone, and near the ground the marker slides
    out of the frame. Real fixes: a gimbal, a wider lens, or a nested marker (a small one
    inside the big one, for the last metre).
-4. **A slow drone needs a gentle position loop.** The 450 with 10" props has a slow
+4. **A slow drone needs a gentle position loop.** The 450 with 9.5" props has a slow
    velocity loop. A position gain tuned for the nimble 5" made it ring around the pad.
    The gain is now derived from the FC's velocity gain (PX4 keeps a ratio of about 2).
 5. **The baro is offset at arming.** Takeoff is complete when the FC says so, not when the
@@ -106,7 +106,7 @@ real drones:
 8. **Wind shear in the last half metre.** The wind is weaker near the ground. The velocity
    loop's integrator still holds the tilt it learned higher up, so during the blind final
    descent the drone accelerates *into* the wind and lands 10–30 cm upwind. A slow
-   (10-inch) frame cannot correct it in time. Real fixes: see the marker all the way down
+   (9.5-inch) frame cannot correct it in time. Real fixes: see the marker all the way down
    (a nested marker or a gimbal), or a faster velocity loop.
 9. **Commit only when centred.** If the descent cone is wider than the commit radius, the
    drone arrives at the commit height off centre, never commits, and keeps descending
@@ -116,12 +116,12 @@ real drones:
 
 | Profile | CV runs on | Wind | Landed within 25 cm | Median error | 90 % within | Mean time |
 |---|---|---:|---:|---:|---:|---:|
-| `esp32_mini` | PC over Wi-Fi (≈130–230 ms, stalls up to 1–2 s) | calm | 10/10 | 5 cm | 8 cm | 18 s |
-| `esp32_mini` | PC over Wi-Fi | 5 m/s | 7/10 | 19 cm | 35 cm | 25 s |
+| `esp32_mini` | PC over Wi-Fi (≈130–230 ms, stalls up to 1–2 s) | calm | 10/10 | 3 cm | 8 cm | 18 s |
+| `esp32_mini` | PC over Wi-Fi | 5 m/s | 7/10 | 20 cm | 29 cm | 30 s |
 | `quad5_pi5_hailo` | onboard Pi 5 (43 ms, 23 % load, +1.3 W) | calm | 10/10 | 10 cm | 13 cm | 21 s |
-| `quad5_pi5_hailo` | onboard | 5 m/s | 7/10 | 21 cm | 31 cm | 28 s |
-| `quad450_jetson` | onboard Jetson (50 ms, 29 % load) | calm | 9/10 | 7 cm | 19 cm | 21 s |
-| `quad450_jetson` | onboard | 5 m/s | 5/10, 4 gave up | 17 cm | 27 cm | 51 s |
+| `quad5_pi5_hailo` | onboard | 5 m/s | 7/10 | 22 cm | 30 cm | 29 s |
+| `quad450_jetson` | onboard Jetson (50 ms, 29 % load) | calm | 9/10 | 8 cm | 20 cm | 21 s |
+| `quad450_jetson` | onboard | 5 m/s | 4/10, 5 gave up | 18 cm | 36 cm | 57 s |
 
 No crashes in 60 runs. "Gave up" means it could not settle over the marker within 60 s and
 landed in place, without tipping over. The error statistics are for the landings on the
@@ -134,7 +134,7 @@ pad. What stands out:
   floor of 2 cm/s and the 8 cm minimum range are modelled.)
 - Wind costs every drone 10–15 cm, mostly in the blind last 0.7 m through the wind
   shear (lesson 8).
-- The heavy 450 with slow 10" props is the weakest in wind. Its fixed camera tilts by
+- The heavy 450 with slow 9.5" props is the weakest in wind. Its fixed camera tilts by
   10–18° to hold position, so the marker keeps sliding out of view around 1 m, and it
   takes twice as long. This is the case for a gimbal.
 
@@ -145,6 +145,11 @@ Reproduce a line with `drone-sim land quad450_jetson --headless --runs 10 --wind
 With 10 landings per line, a change of one landing is noise: after the link-stall fix
 (frames are fresh after a stall) the ESP32 in wind went from 8/10 to 7/10, faster but
 with two landings 34 and 43 cm off.
+
+The table was re-measured after the propulsion and battery models were calibrated on
+bench data (docs/propulsion-validation.md). Precision did not change beyond that noise;
+the energy per landing did (the 5" now uses ~70 mAh calm, ~100 mAh in wind, up from
+45 / 58), because the old model under-estimated hover power.
 
 An earlier version of this page reported better numbers for wind (for example 7/10 for
 the 450). An independent review found that they included two bugs: tip-overs were

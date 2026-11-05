@@ -1,0 +1,22 @@
+# Crazyflie 2.x, four 7x16 coreless brushed motors (14000 kv, 2.7 g) with the stock 45 mm props,
+# held down on a scale, powered by a lab supply through cables. Values are for the WHOLE quad
+# (4 motors + electronics: 0.24 A at 0 % PWM). Thrust is the total of four rotors.
+# Source: Bitcraze, https://www.bitcraze.io/documentation/repository/crazyflie-firmware/master/functional-areas/pwm-to-thrust/ (2015 test)
+# motor: kv=14000 mass_g=2.7 driver=MOSFET PWM (no ESC)
+pwm_pct,thrust_g,current_a,voltage_v,rpm
+0,0.0,0.24,4.01,0
+6.25,1.6,0.37,3.98,4485
+12.5,4.8,0.56,3.95,7570
+18.75,7.9,0.75,3.92,9374
+25,10.9,0.94,3.88,10885
+31.25,13.9,1.15,3.84,12277
+37.5,17.3,1.37,3.80,13522
+43.25,21.0,1.59,3.76,14691
+50,24.4,1.83,3.71,15924
+56.25,28.6,2.11,3.67,17174
+62.5,32.8,2.39,3.65,18179
+68.75,37.3,2.71,3.62,19397
+75,41.7,3.06,3.56,20539
+81.25,46.0,3.46,3.48,21692
+87.5,51.9,3.88,3.40,22598
+93.75,57.9,4.44,3.30,23882
