@@ -116,12 +116,12 @@ real drones:
 
 | Profile | CV runs on | Wind | Landed within 25 cm | Median error | 90 % within | Mean time |
 |---|---|---:|---:|---:|---:|---:|
-| `esp32_mini` | PC over Wi-Fi (≈130–230 ms, stalls up to 1–2 s) | calm | 10/10 | 3 cm | 8 cm | 18 s |
-| `esp32_mini` | PC over Wi-Fi | 5 m/s | 7/10 | 20 cm | 29 cm | 30 s |
-| `quad5_pi5_hailo` | onboard Pi 5 (43 ms, 23 % load, +1.3 W) | calm | 10/10 | 10 cm | 13 cm | 21 s |
-| `quad5_pi5_hailo` | onboard | 5 m/s | 7/10 | 22 cm | 30 cm | 29 s |
+| `esp32_mini` | PC over Wi-Fi (≈130–230 ms, stalls up to 1–2 s) | calm | 10/10 | 4 cm | 8 cm | 18 s |
+| `esp32_mini` | PC over Wi-Fi | 5 m/s | 7/10 | 17 cm | 29 cm | 32 s |
+| `quad5_pi5_hailo` | onboard Pi 5 (43 ms, 23 % load, +1.3 W) | calm | 10/10 | 10 cm | 13 cm | 22 s |
+| `quad5_pi5_hailo` | onboard | 5 m/s | 6/10 | 22 cm | 31 cm | 28 s |
 | `quad450_jetson` | onboard Jetson (50 ms, 29 % load) | calm | 9/10 | 8 cm | 20 cm | 21 s |
-| `quad450_jetson` | onboard | 5 m/s | 4/10, 5 gave up | 18 cm | 36 cm | 57 s |
+| `quad450_jetson` | onboard | 5 m/s | 4/10, 4 gave up | 18 cm | 36 cm | 52 s |
 
 No crashes in 60 runs. "Gave up" means it could not settle over the marker within 60 s and
 landed in place, without tipping over. The error statistics are for the landings on the
@@ -132,7 +132,7 @@ pad. What stands out:
   ~6 cm/s error, and that error adds up in the blind last 0.7 m. This is why real
   precision-landing kits add a downward flow sensor and a rangefinder. (The flow's error
   floor of 2 cm/s and the 8 cm minimum range are modelled.)
-- Wind costs every drone 10–15 cm, mostly in the blind last 0.7 m through the wind
+- Wind costs every drone 10–13 cm, mostly in the blind last 0.7 m through the wind
   shear (lesson 8).
 - The heavy 450 with slow 9.5" props is the weakest in wind. Its fixed camera tilts by
   10–18° to hold position, so the marker keeps sliding out of view around 1 m, and it
@@ -150,6 +150,11 @@ The table was re-measured after the propulsion and battery models were calibrate
 bench data (docs/propulsion-validation.md). Precision did not change beyond that noise;
 the energy per landing did (the 5" now uses ~70 mAh calm, ~100 mAh in wind, up from
 45 / 58), because the old model under-estimated hover power.
+
+Re-measured once more after the ESC startup current limit and the 0.5 s motor spool-up
+were added (2026-11-05): again within the noise of 10 runs. The 5" in wind went from 7/10
+to 6/10 (one landing at 26 cm instead of under 25), the ESP32's calm median from 3 to
+4 cm; the 450 is where it was.
 
 An earlier version of this page reported better numbers for wind (for example 7/10 for
 the 450). An independent review found that they included two bugs: tip-overs were

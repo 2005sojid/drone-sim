@@ -32,18 +32,77 @@ class ConfigError(ValueError):
     """Raised when a drone profile is missing a field or has an impossible value."""
 
 
+# Symmetric layouts: number of motors and the angle of motor 1 from the nose (degrees,
+# positive = to the left, FLU). "x" layouts have the nose between two arms, "plus" layouts
+# have an arm pointing forward.
+LAYOUTS: dict[str, tuple[int, float]] = {
+    "quad_x": (4, -45.0),
+    "quad_plus": (4, 0.0),
+    "hex_x": (6, -30.0),
+    "hex_plus": (6, 0.0),
+    "octo_x": (8, -22.5),
+    "octo_plus": (8, 0.0),
+}
+CUSTOM_LAYOUT = "custom"
+
+
+@dataclass(frozen=True)
+class MotorPosition:
+    """One motor of a custom layout: body frame (x forward, y left), from the centre of mass."""
+
+    x_mm: float
+    y_mm: float
+    spin: str  # "ccw" or "cw", seen from above
+
+    @property
+    def spin_sign(self) -> float:
+        return 1.0 if self.spin == "ccw" else -1.0
+
+
 @dataclass(frozen=True)
 class FrameConfig:
-    layout: str  # only "quad_x" for now
-    motor_spacing_mm: float  # diagonal motor-to-motor distance ("wheelbase")
+    layout: str  # a key of LAYOUTS, or "custom" with an explicit ``motors`` list
     body_size_mm: tuple[float, float, float]  # length (x), width (y), height (z)
     leg_height_mm: float
     mass_g: float  # bare frame: plates, arms, screws, standoffs
+    # Diagonal motor-to-motor distance ("wheelbase", what shops call "F450", "250 mm").
+    # For a custom layout it is derived from the motor positions.
+    motor_spacing_mm: float | None = None
+    motors: tuple[MotorPosition, ...] = ()
+
+    @property
+    def motor_count(self) -> int:
+        if self.layout == CUSTOM_LAYOUT:
+            return len(self.motors)
+        return LAYOUTS[self.layout][0]
+
+    def motor_positions(self) -> list[tuple[float, float, float]]:
+        """(x, y, spin) per motor, metres; spin +1 = counter-clockwise seen from above.
+
+        Quad-X keeps the PX4 / ArduPilot order (FR, RL, FL, RR). Other symmetric layouts go
+        clockwise seen from above from motor 1, with spins alternating so that every
+        CCW rotor has a CW neighbour to cancel its torque.
+        """
+        if self.layout == CUSTOM_LAYOUT:
+            return [(m.x_mm / 1000.0, m.y_mm / 1000.0, m.spin_sign) for m in self.motors]
+        arm = self.arm_length
+        if self.layout == "quad_x":
+            angles, spins = (-45.0, 135.0, 45.0, -135.0), (1.0, 1.0, -1.0, -1.0)
+        else:
+            n, first = LAYOUTS[self.layout]
+            angles = tuple(first - 360.0 * i / n for i in range(n))
+            spins = tuple(1.0 if i % 2 == 0 else -1.0 for i in range(n))
+        return [
+            (arm * math.cos(math.radians(a)), arm * math.sin(math.radians(a)), s)
+            for a, s in zip(angles, spins, strict=True)
+        ]
 
     @property
     def arm_length(self) -> float:
-        """Distance from the centre to a motor axis, metres."""
-        return self.motor_spacing_mm / 2000.0
+        """Distance from the centre to the farthest motor axis, metres."""
+        if self.layout == CUSTOM_LAYOUT:
+            return max(math.hypot(m.x_mm, m.y_mm) for m in self.motors) / 1000.0
+        return (self.motor_spacing_mm or 0.0) / 2000.0
 
 
 @dataclass(frozen=True)
@@ -131,11 +190,28 @@ class ESCConfig:
     current_a: float | None = None  # continuous rating per motor (datasheet)
     burst_a: float | None = None  # short burst rating (~10 s)
     loss_k: float | None = None
+    # How often the ESC takes a new command: 50 for classic servo PWM (a new pulse every
+    # 20 ms), ~400-500 for fast PWM / OneShot, None = every control step (DShot, or a
+    # brushed MOSFET driven straight from the flight controller's PWM).
+    update_hz: float | None = None
+    # Motor (phase) current the ESC lets through. A brushless ESC ramps the duty up while
+    # the motor is slow (BLHeli "rampup power", AM32 current limit), so a standing motor
+    # never sees its stall current. None = 1.25 x the burst (or continuous) rating for a
+    # brushless ESC, and no limit for a brushed MOSFET driver, which simply switches on.
+    current_limit_a: float | None = None
 
     def loss_coefficient(self, brushed: bool) -> float:
         if self.loss_k is not None:
             return self.loss_k
         return 0.02 if brushed else 0.0045
+
+    def phase_current_limit(self, brushed: bool) -> float | None:
+        if self.current_limit_a is not None:
+            return self.current_limit_a
+        rating = self.burst_a or self.current_a
+        if brushed or not rating:
+            return None
+        return 1.25 * rating
 
 
 @dataclass(frozen=True)
@@ -145,6 +221,12 @@ class BatteryConfig:
     internal_resistance_mohm: float  # whole pack
     mass_g: float
     c_rating: float | None = None
+    # "lipo" (RC packs) or "liion" (18650 / 21700 cylindrical cells: lower voltage under
+    # load, discharged deeper, usually much lower current ratings).
+    chemistry: str = "lipo"
+    # Continuous current limit of the whole pack, when it is not given as a C rating
+    # (Li-ion cells are rated in amps: e.g. 20 A for a Samsung 25R).
+    max_continuous_a: float | None = None
 
     @property
     def capacity_ah(self) -> float:
@@ -152,6 +234,8 @@ class BatteryConfig:
 
     @property
     def max_current_a(self) -> float | None:
+        if self.max_continuous_a is not None:
+            return self.max_continuous_a
         return None if self.c_rating is None else self.c_rating * self.capacity_ah
 
 
@@ -200,7 +284,10 @@ class CameraConfig:
 class SensorsConfig:
     """How well the flight controller knows where it is. Defaults: GPS + barometer."""
 
-    velocity_source: str = "gps"  # "gps" (outdoors) or "flow" (optical flow + rangefinder)
+    # "gps" (outdoors), "flow" (optical flow + rangefinder) or "none" (IMU only: no
+    # position hold, no GUIDED mode)
+    velocity_source: str = "gps"
+    baro: bool = True  # a barometer; without it (or a rangefinder) there is no ALT_HOLD
     gps_pos_noise_m: float = 0.7  # slowly wandering position error (1 sigma)
     gps_vel_noise_mps: float = 0.06
     flow_noise_per_m: float = 0.03  # optical-flow velocity error per metre of height
@@ -256,6 +343,14 @@ class FlightControllerConfig:
     takeoff_altitude_m: float = 1.5
     land_speed_mps: float = 0.6
     idle_throttle: float = 0.05
+    # Battery voltage (under load) below which the flight controller's supply drops out
+    # and it resets (brownout): after a reset it boots disarmed, so the drone falls.
+    # 0 = powered by a regulator that never drops out in the pack's voltage range.
+    brownout_v: float = 0.0
+    reboot_s: float = 0.6  # boot time after a brownout before it can be armed again
+    # Motors ramp from idle to full authority over this long when they first leave idle,
+    # like ArduPilot's MOT_SPOOL_TIME (0.5 s) / PX4's spool-up: no current punch at takeoff.
+    spool_up_s: float = 0.5
     # Optional manual overrides of the auto-derived gains, e.g. {"rate_kp": 20.0}.
     gains: dict[str, float] = field(default_factory=dict)
 
@@ -279,7 +374,9 @@ class DroneConfig:
     ground_station: ComputeConfig = GROUND_STATION
     source: Path | None = None
 
-    motor_count: int = 4
+    @property
+    def motor_count(self) -> int:
+        return self.frame.motor_count
 
     # ---- derived quantities -------------------------------------------------------
     def mass_breakdown_g(self) -> list[tuple[str, float]]:
@@ -358,21 +455,47 @@ def _positive(where: str, **values: float) -> None:
             raise ConfigError(f"{where}: '{key}' must be > 0, got {value!r}")
 
 
+def _parse_frame(raw: dict[str, Any], where: str) -> FrameConfig:
+    data = dict(raw)
+    data["body_size_mm"] = tuple(data.get("body_size_mm", ()))
+    motors = data.get("motors") or ()
+    if not isinstance(motors, (list, tuple)):
+        raise ConfigError(f"{where}: 'motors' must be a list of {{x_mm, y_mm, spin}}")
+    data["motors"] = tuple(_build(MotorPosition, dict(m), f"{where} [motors]") for m in motors)
+    frame = _build(FrameConfig, data, where)
+    if len(frame.body_size_mm) != 3:
+        raise ConfigError(f"{where}: body_size_mm must be [length, width, height]")
+    _positive(where, mass_g=frame.mass_g)
+    known = ", ".join([*LAYOUTS, CUSTOM_LAYOUT])
+    if frame.layout == CUSTOM_LAYOUT:
+        if len(frame.motors) < 4:
+            # One to three fixed rotors cannot hold all three axes: a tricopter tilts a
+            # motor with a servo for yaw, a bicopter tilts both. Not modelled.
+            raise ConfigError(
+                f"{where}: a custom layout needs at least 4 motors (fixed rotors), got "
+                f"{len(frame.motors)}; tricopters and bicopters need tilting motors (servos), "
+                "which the simulator does not model"
+            )
+        for m in frame.motors:
+            if m.spin not in ("cw", "ccw"):
+                raise ConfigError(f"{where} [motors]: spin must be 'cw' or 'ccw', got {m.spin!r}")
+        if frame.arm_length <= 0:
+            raise ConfigError(f"{where} [motors]: motors cannot all sit at the centre")
+    elif frame.layout in LAYOUTS:
+        if frame.motors:
+            raise ConfigError(f"{where}: 'motors' is only for layout 'custom'")
+        _positive(where, motor_spacing_mm=frame.motor_spacing_mm)
+    else:
+        raise ConfigError(f"{where}: unknown layout {frame.layout!r} (known: {known})")
+    return frame
+
+
 def parse_profile(raw: dict[str, Any], source: Path | None = None) -> DroneConfig:
     where = str(source) if source else "profile"
     if not isinstance(raw, dict):
         raise ConfigError(f"{where}: top level must be a mapping")
 
-    frame_raw = dict(_section(raw, "frame", where))
-    frame_raw["body_size_mm"] = tuple(frame_raw.get("body_size_mm", ()))
-    frame = _build(FrameConfig, frame_raw, f"{where} [frame]")
-    if frame.layout != "quad_x":
-        raise ConfigError(
-            f"{where} [frame]: only layout 'quad_x' is supported, got {frame.layout!r}"
-        )
-    if len(frame.body_size_mm) != 3:
-        raise ConfigError(f"{where} [frame]: body_size_mm must be [length, width, height]")
-    _positive(f"{where} [frame]", motor_spacing_mm=frame.motor_spacing_mm, mass_g=frame.mass_g)
+    frame = _parse_frame(_section(raw, "frame", where), f"{where} [frame]")
 
     prop = _build(PropellerConfig, _section(raw, "propeller", where), f"{where} [propeller]")
     _positive(f"{where} [propeller]", diameter_in=prop.diameter_in, pitch_in=prop.pitch_in)
@@ -397,9 +520,13 @@ def parse_profile(raw: dict[str, Any], source: Path | None = None) -> DroneConfi
             raise ConfigError(f"{where} [esc]: '{key}' must be > 0, got {value!r}")
     if esc.loss_k is not None and not esc.loss_k >= 0:
         raise ConfigError(f"{where} [esc]: 'loss_k' must be >= 0, got {esc.loss_k!r}")
+    if esc.update_hz is not None and not esc.update_hz > 0:
+        raise ConfigError(f"{where} [esc]: 'update_hz' must be > 0, got {esc.update_hz!r}")
 
     battery = _build(BatteryConfig, _section(raw, "battery", where), f"{where} [battery]")
     _positive(f"{where} [battery]", cells=battery.cells, capacity_mah=battery.capacity_mah)
+    if battery.chemistry not in ("lipo", "liion"):
+        raise ConfigError(f"{where} [battery]: chemistry must be 'lipo' or 'liion'")
 
     def camera_from(key: str) -> CameraConfig:
         cam_raw = dict(_section(raw, key, where))
@@ -420,8 +547,8 @@ def parse_profile(raw: dict[str, Any], source: Path | None = None) -> DroneConfi
             ComputeConfig, _section(raw, "ground_station", where), f"{where} [ground_station]"
         )
     sensors = _build(SensorsConfig, raw.get("sensors", {}) or {}, f"{where} [sensors]")
-    if sensors.velocity_source not in ("gps", "flow"):
-        raise ConfigError(f"{where} [sensors]: velocity_source must be 'gps' or 'flow'")
+    if sensors.velocity_source not in ("gps", "flow", "none"):
+        raise ConfigError(f"{where} [sensors]: velocity_source must be 'gps', 'flow' or 'none'")
     if sensors.velocity_source == "flow" and sensors.rangefinder_max_m <= 0:
         raise ConfigError(f"{where} [sensors]: optical flow needs a rangefinder_max_m > 0")
     link = _build(LinkConfig, raw.get("link", {}) or {}, f"{where} [link]")

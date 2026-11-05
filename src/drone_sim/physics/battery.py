@@ -27,15 +27,27 @@ import numpy as np
 from drone_sim.config import BatteryConfig
 from drone_sim.fastmath import clamp
 
-# Resting LiPo cell voltage vs state of charge. Typical curve; real packs differ by a few
-# percent.
-# Below 0: over-discharge, where the voltage collapses.
+# Resting cell voltage vs state of charge. Typical curves; real cells differ by a few
+# percent. Below 0: over-discharge, where the voltage collapses.
 _SOC = np.array([-0.05, 0.0, 0.05, 0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80, 0.90, 1.00])
-_OCV = np.array([2.70, 3.30, 3.50, 3.60, 3.68, 3.73, 3.77, 3.80, 3.85, 3.92, 4.00, 4.08, 4.20])
+_OCV = {
+    # LiPo RC pack (LiCoO2 pouch): flat around 3.7-3.8 V, steep below 10 %.
+    "lipo": np.array(
+        [2.70, 3.30, 3.50, 3.60, 3.68, 3.73, 3.77, 3.80, 3.85, 3.92, 4.00, 4.08, 4.20]
+    ),
+    # Li-ion 18650 / 21700 (NMC / NCA): lower and more sloped; rated down to 2.5 V.
+    "liion": np.array(
+        [2.60, 3.00, 3.30, 3.42, 3.53, 3.60, 3.66, 3.73, 3.80, 3.88, 3.96, 4.05, 4.20]
+    ),
+}
 SOC_MIN = -0.05
 
-CELL_EMPTY_V = 3.5  # under-load voltage at which a pilot should start landing
-CELL_CUTOFF_V = 3.3  # under load: the voltage is about to collapse, land now
+# Under-load voltage at which a pilot should start landing, and at which the flight ends
+# (the voltage is about to collapse). Li-ion cells are discharged deeper.
+EMPTY_V = {"lipo": 3.5, "liion": 3.3}
+CUTOFF_V = {"lipo": 3.3, "liion": 3.0}
+CELL_EMPTY_V = EMPTY_V["lipo"]
+CELL_CUTOFF_V = CUTOFF_V["lipo"]
 CELL_FLOOR_V = 2.5  # the terminal voltage never reads lower (a collapsed pack)
 R1_RATIO = 0.5  # slow (diffusion) resistance relative to R0
 TAU_S = 20.0  # its time constant
@@ -45,8 +57,8 @@ HEAT_CAPACITY = 1000.0  # J / (kg K), LiPo pouch cells
 HOT_C = 60.0  # above this the pack is being damaged
 
 
-def cell_ocv(soc: float) -> float:
-    return float(np.interp(clamp(soc, SOC_MIN, 1.0), _SOC, _OCV))
+def cell_ocv(soc: float, chemistry: str = "lipo") -> float:
+    return float(np.interp(clamp(soc, SOC_MIN, 1.0), _SOC, _OCV[chemistry]))
 
 
 def capacity_factor(temp_c: float) -> float:
@@ -81,7 +93,15 @@ class Battery:
 
     @property
     def open_circuit_voltage(self) -> float:
-        return self.cfg.cells * cell_ocv(self.soc)
+        return self.cfg.cells * cell_ocv(self.soc, self.cfg.chemistry)
+
+    @property
+    def empty_cell_v(self) -> float:
+        return EMPTY_V[self.cfg.chemistry]
+
+    @property
+    def cutoff_cell_v(self) -> float:
+        return CUTOFF_V[self.cfg.chemistry]
 
     @property
     def voltage(self) -> float:

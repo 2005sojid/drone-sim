@@ -40,6 +40,9 @@ from drone_sim.physics.world import DroneState
 THROTTLE_DEADBAND = 0.10  # around centre stick in ALT_HOLD
 
 
+SPOOL_IDLE_DEBOUNCE_S = 0.4  # ground idle this long before the next takeoff spools up again
+
+
 class FlightMode(StrEnum):
     ANGLE = "ANGLE"
     ALT_HOLD = "ALT_HOLD"
@@ -170,11 +173,34 @@ class FlightController:
         self.mass = self.airframe.mass
         self.inertia = self.airframe.inertia
         self.messages: deque[tuple[float, str]] = deque(maxlen=8)
-        self.mode = FlightMode.ALT_HOLD
+        s = cfg.sensors
+        has_altitude = s.baro or s.rangefinder_max_m > 0
+        self.available_modes: tuple[FlightMode, ...] = (FlightMode.ANGLE,)
+        if has_altitude:
+            self.available_modes += (FlightMode.ALT_HOLD,)
+            if s.velocity_source != "none":
+                self.available_modes += (FlightMode.GUIDED,)
+        self.mode = FlightMode.ALT_HOLD if has_altitude else FlightMode.ANGLE
         self.reset()
 
     # ---- state -------------------------------------------------------------------------
+    def brownout(self, now: float) -> None:
+        """The supply dipped: the board resets and boots disarmed, as a real one does."""
+        self.reset()
+        self._now = now
+        self.rebooting_until = now + self.limits.reboot_s
+        self.disarm_reason = "brownout reset"
+        self.say("BROWNOUT: flight controller reset, motors stopped")
+
+    def supply_low(self, now: float) -> None:
+        """Still below the brownout level: the board stays in reset, and its boot time
+        counts from when the supply comes back."""
+        self.rebooting_until = max(self.rebooting_until, now + self.limits.reboot_s)
+
     def reset(self) -> None:
+        self.rebooting_until = 0.0
+        self.spool_start: float | None = None
+        self.idle_since: float | None = None
         self.armed = False
         self.landed = True
         self.auto: str | None = None  # "takeoff" | "land" | None
@@ -209,6 +235,9 @@ class FlightController:
         if state.crashed:
             self.say("cannot arm: crashed (press R to reset)")
             return False
+        if state.time < self.rebooting_until:
+            self.say("cannot arm: flight controller is rebooting")
+            return False
         tilt = math.degrees(math.acos(max(-1.0, min(1.0, state.rotation[2, 2]))))
         if tilt > 30:
             self.say("cannot arm: not level")
@@ -217,6 +246,7 @@ class FlightController:
             self.say("cannot arm: throttle not low")
             return False
         self.armed = True
+        self.spool_start = None
         self.landed = True
         self.auto = None
         self.home_z = state.position[2]
@@ -236,6 +266,14 @@ class FlightController:
 
     def set_mode(self, mode: FlightMode, state: DroneState) -> None:
         if mode is self.mode:
+            return
+        if mode not in self.available_modes:
+            need = (
+                "a barometer or rangefinder"
+                if mode is FlightMode.ALT_HOLD
+                else ("an altitude sensor and GPS or optical flow")
+            )
+            self.say(f"no {mode.value}: needs {need}")
             return
         if mode is FlightMode.GUIDED:
             self.vel_i[:] = 0.0
@@ -265,6 +303,9 @@ class FlightController:
             self.say("guided setpoints resumed")
 
     def takeoff(self, state: DroneState, sticks: Sticks, altitude: float | None = None) -> None:
+        if FlightMode.ALT_HOLD not in self.available_modes:
+            self.say("no auto takeoff without an altitude sensor: fly in ANGLE")
+            return
         if self.mode is not FlightMode.ALT_HOLD:
             self.set_mode(FlightMode.ALT_HOLD, state)
         if not self.armed and not self.arm(state, sticks):
@@ -278,6 +319,9 @@ class FlightController:
     def land(self, state: DroneState) -> None:
         if not self.armed:
             return
+        if FlightMode.ALT_HOLD not in self.available_modes:
+            self.say("no auto landing without an altitude sensor")
+            return
         if self.mode is not FlightMode.ALT_HOLD:
             self.set_mode(FlightMode.ALT_HOLD, state)
         self.auto = "land"
@@ -285,19 +329,20 @@ class FlightController:
 
     # ---- control loop ------------------------------------------------------------------
     def update(self, state: DroneState, sticks: Sticks, dt: float) -> np.ndarray:
-        """One control step. Returns ESC throttles (4,)."""
+        """One control step. Returns ESC throttles (one per motor)."""
         self._now = state.time
         sticks = sticks.clamped()
         if state.crashed and self.armed:
             self.disarm(f"crash ({state.crash_reason})")
+        n = self.airframe.motor_count
         if not self.armed:
             self.collective = 0.0
             self.telemetry = {"collective": 0.0}
-            return np.zeros(4)
+            return np.zeros(n)
 
         voltage = state.battery_voltage
         _, f_max = self.mixer.thrust_limits(voltage)
-        max_collective = 4 * f_max
+        max_collective = n * f_max
 
         roll_sp, pitch_sp, yaw_rate_sp = self._stick_attitude(sticks)
         if self.mode is FlightMode.ANGLE:
@@ -314,19 +359,39 @@ class FlightController:
                 roll_sp = pitch_sp = 0.0
             yaw_rate_sp = sp.yaw_rate
         if not self.armed:  # auto-disarm happened inside
-            return np.zeros(4)
+            return np.zeros(n)
 
         self.collective = collective
         if spool:
             # On the ground at idle: no attitude control, so nothing winds up or tips over.
             self.rate_i[:] = 0.0
+            # Back to ground idle for good (ArduPilot debounces this by 0.4 s): the next
+            # takeoff spools up again. A brief throttle chop in the air does not count.
+            if self.idle_since is None:
+                self.idle_since = state.time
+            if state.time - self.idle_since >= SPOOL_IDLE_DEBOUNCE_S:
+                self.spool_start = None
             self.telemetry = {"collective": 0.0, "spool": True}
-            return np.full(4, self.limits.idle_throttle)
+            return np.full(n, self.limits.idle_throttle)
 
+        self.idle_since = None
+        if self.spool_start is None:
+            self.spool_start = state.time
+        ramp = self.cfg.fc.spool_up_s
+        spooling = ramp > 0 and state.time - self.spool_start < ramp
         torque, rate_sp = self._attitude(
-            state, roll_sp, pitch_sp, yaw_rate_sp, dt, integrate=collective > 0.4 * self.weight
+            state,
+            roll_sp,
+            pitch_sp,
+            yaw_rate_sp,
+            dt,
+            integrate=collective > 0.4 * self.weight and not spooling,
         )
         throttle, info = self.mixer.mix(collective, torque, voltage)
+        if spooling:
+            idle = self.limits.idle_throttle
+            cap = idle + (1.0 - idle) * (state.time - self.spool_start) / ramp
+            throttle = np.minimum(throttle, cap)
         self.telemetry = {
             "collective": collective / max_collective,
             "rate_sp": rate_sp,

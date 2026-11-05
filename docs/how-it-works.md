@@ -54,6 +54,13 @@ Two more effects, both measured (details and error tables in
 
 - **ESC losses at partial throttle**, `P = loss_k · V²/R · 2·sqrt(d(1 − d))` per motor. Without
   them a 5" quad's hover power comes out 20–25 % too low, and its flight time too long.
+- **ESC update rate.** `esc.update_hz` holds each command until the next update:
+  400 Hz or DShot is effectively continuous, while a 50 Hz servo-PWM ESC holds every
+  command for 20 ms. That delay is part of the loop, so slow ESCs wobble.
+- **ESC current limit.** A brushless ESC ramps the duty while the motor is slow (BLHeli
+  "rampup power", AM32 current limit), so a standing motor never sees its stall current:
+  the phase current is held at `esc.current_limit_a` (default 1.25 x the burst rating).
+  A brushed MOSFET driver just switches on, with no limit.
 - **Inflow.** Air through the disc from above (climbing, or the axial part of the airflow
   in forward flight) lowers thrust and torque with the advance ratio `J = V/(nD)`. This
   is fitted to wind-tunnel data. Descending straight down near the hover induced velocity
@@ -73,7 +80,10 @@ a throttle value. This is what PX4/ArduPilot call thrust linearisation.
 V = cells · OCV(state of charge) − I · R0 − V_rc          (V_rc: slow sag, τ = 20 s)
 ```
 
-`OCV` is a typical LiPo resting-voltage curve (4.2 V full, 3.3 V empty per cell). Current
+`OCV` is a typical resting-voltage curve for the pack chemistry. A LiPo cell rests at 4.2 V
+full and 3.3 V empty. Under load the HUD battery turns red below 3.5 V per cell and the
+calculator ends the flight at 3.3 V. Li-ion 18650 / 21700 is lower and more sloped: 3.0 V
+empty at rest, red below 3.3 V, the flight ends at 3.0 V. Current
 draw is the sum of `u · I_motor + ESC loss / V` over the motors (an ESC is a buck
 converter) plus the avionics: FC, receiver, camera and **the onboard computer**, from
 their `power_w`.
@@ -94,6 +104,13 @@ pays for and cooled by the prop wash. A motor at its rated current settles ~75 K
 the air. At 180 °C a motor burns out; at 130 °C an ESC fails. Either way that rotor
 stops, the flight controller reports it, and the drone usually goes down, as it would in
 reality. The HUD shows pack, hottest motor and hottest ESC temperatures.
+
+**Flight-controller brownout.** `fc.brownout_v` is the battery voltage under load at which
+the flight controller's own supply drops out: for an ESP32 fed through a regulator,
+2.43 V plus the regulator's dropout. Below it the FC resets: the motors stop and it stays
+disarmed for `reboot_s` (0.6 s) while it boots, so the drone falls. A wrong regulator only
+shows up when the pack sags, in a punch or late in the flight. The constructor sets this
+value for you.
 
 ## 4. Aerodynamics
 
@@ -139,7 +156,7 @@ A cascade of simple loops, each faster than the one around it:
 ```
 ALT_HOLD:  altitude ─P→ climb rate ─PI→ vertical accel ─→ total thrust ─┐
 ANGLE:     throttle stick (centre = hover) ─────────────→ total thrust ─┤
-sticks ─→ desired angle ─P→ desired rate ─PI→ angular accel ─→ torque ──┴→ mixer → 4 throttles
+sticks ─→ desired angle ─P→ desired rate ─PI→ angular accel ─→ torque ──┴→ mixer → N throttles
 ```
 
 - **Attitude loop.** The error between the current and desired orientation is computed
@@ -149,9 +166,19 @@ sticks ─→ desired angle ─P→ desired rate ─PI→ angular accel ─→ t
 - **Gains are derived** from the motor time constant τ: `rate_kp = 0.35/τ` gives a damping
   ratio of about 0.85 against the motor lag, and the angle loop is 2.5× slower. You can
   override any gain in `fc.gains` in the profile.
-- **Mixer.** Inverts the allocation matrix (motor positions, spin directions,
-  torque-to-thrust ratio). When a request is impossible it keeps roll/pitch first, then
-  total thrust, then yaw. This is why the drone stays level at full throttle.
+- **Mixer.** Takes the pseudo-inverse of the allocation matrix: motor positions, spin
+  directions, torque-to-thrust ratio, for any number of motors. Layouts: `quad_x` (PX4
+  motor order), `quad_plus`, `hex_x/plus`, `octo_x/plus`, or `custom` motor coordinates.
+  A layout is refused if it cannot control all four axes (rank < 4) or if some motor
+  would have to push down to hover. When a request is impossible it keeps roll/pitch
+  first, then total thrust, then yaw. This is why the drone stays level at full throttle.
+- **Modes follow the sensors.** `ANGLE` always works. `ALT_HOLD`, auto takeoff and auto landing
+  need a barometer or a rangefinder (`sensors.baro`, `sensors.rangefinder_max_m`).
+  `GUIDED` also needs GPS or optical flow (`sensors.velocity_source`: gps / flow / none).
+  With a rangefinder but no barometer, the height above the rangefinder's range comes from
+  the accelerometer alone: its residual bias (0.08 m/s², 1 σ) integrates into a drift that
+  grows with t², so the drone sinks or climbs until the rangefinder sees the ground again. A cheap ESP32
+  build with only an IMU is flown in `ANGLE`, like the real thing.
 - **Landing detector.** Works like ArduPilot's and PX4's. Either a clear descent
   (faster than 0.2 m/s) has been commanded for 0.5 s, yet we are not moving and the thrust
   is already below hover, or we need almost no thrust at all. The commanded descent has
@@ -164,7 +191,11 @@ sticks ─→ desired angle ─P→ desired rate ─PI→ angular accel ─→ t
   drone landing with sideways speed or in wind trips over its legs. After 0.7 s it counts
   as landed and auto-land or `GUIDED` disarms. Tilting past 35° on the ground disarms at
   once.
-- **Arming checks.** Not crashed, roughly level, and throttle low in `ANGLE`.
+- **Arming checks.** Not crashed, roughly level, throttle low in `ANGLE`, not rebooting
+  after a brownout.
+- **Spool-up.** When the motors first leave idle, their output ramps to full authority
+  over `fc.spool_up_s` (0.5 s, like ArduPilot's `MOT_SPOOL_TIME`). Without it a takeoff is
+  a current punch that sags the pack far more than a real one does.
 - **`GUIDED` mode** is for a companion computer, like PX4 `OFFBOARD` and ArduPilot
   `GUIDED`. It takes world-frame velocity setpoints. Velocity error goes through a PI loop
   (the integrator learns the wind) to acceleration, then to tilt. If setpoints stop

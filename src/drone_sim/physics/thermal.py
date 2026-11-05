@@ -85,16 +85,17 @@ def induced_velocity(
 
 
 class PowertrainThermal:
-    """Temperatures and failures of the four motors and ESC channels."""
+    """Temperatures and failures of every motor and ESC channel."""
 
     def __init__(self, cfg: DroneConfig, rotor: RotorModel, ambient_c: float = 25.0) -> None:
         self.rotor = rotor
         self.p = ThermalParams.from_config(cfg, rotor)
         self.ambient_c = ambient_c
-        self.motor_c = np.full(4, ambient_c)
-        self.esc_c = np.full(4, ambient_c)
-        self.motor_dead = np.zeros(4, dtype=bool)
-        self.esc_dead = np.zeros(4, dtype=bool)
+        n = cfg.motor_count
+        self.motor_c = np.full(n, ambient_c)
+        self.esc_c = np.full(n, ambient_c)
+        self.motor_dead = np.zeros(n, dtype=bool)
+        self.esc_dead = np.zeros(n, dtype=bool)
         self.motor_max_c = ambient_c
         self.esc_max_c = ambient_c
 
@@ -145,7 +146,7 @@ class PowertrainThermal:
         self.esc_max_c = max(self.esc_max_c, float(self.esc_c.max()))
 
         events = []
-        for i in range(4):
+        for i in range(len(self.motor_c)):
             for limit in MOTOR_WARN_C:
                 if old_motor[i] < limit <= self.motor_c[i]:
                     events.append(f"motor {i + 1} hot: {limit:.0f} C")
@@ -175,7 +176,7 @@ def steady_state(
     """A long run at a steady throttle in still air: where the motor and ESC settle, and
     their conductances / heat capacities (for ``time_to``)."""
     th = PowertrainThermal(cfg, rotor, ambient_c)
-    u = np.full(4, throttle)
+    u = np.full(cfg.motor_count, throttle)
     omega = rotor.steady_omega(u, voltage)
     current = rotor.current(u, voltage, omega)
     q_m, q_e = th.heat(u, voltage, omega, current)

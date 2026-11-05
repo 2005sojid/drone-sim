@@ -80,6 +80,7 @@ class RotorModel:
     radius: float  # m, propeller radius
     j0: float = 0.75  # zero-thrust advance ratio
     esc_loss_k: float = 0.0  # W per V^2 at 50 % duty (see module doc)
+    phase_limit_a: float | None = None  # ESC phase-current limit (ESCConfig), None = none
 
     @classmethod
     def from_config(cls, cfg: DroneConfig, ambient_c: float = DEFAULT_AMBIENT_C) -> RotorModel:
@@ -103,6 +104,7 @@ class RotorModel:
             radius=d / 2,
             j0=J0_PER_PITCH_RATIO * pitch_ratio,
             esc_loss_k=cfg.esc.loss_coefficient(cfg.motor.brushed) / cfg.motor.resistance,
+            phase_limit_a=cfg.esc.phase_current_limit(cfg.motor.brushed),
         )
 
     @property
@@ -128,6 +130,12 @@ class RotorModel:
         c = -(u * voltage / r - self.no_load_current) / kv
         disc = np.maximum(b * b - 4 * a * c, 0.0)
         omega = (-b + np.sqrt(disc)) / (2 * a)
+        if self.phase_limit_a is not None:
+            # The ESC holds the phase current at its limit: in steady state the prop then
+            # turns where its drag needs exactly that current.
+            omega = np.minimum(
+                omega, np.sqrt(max(self.phase_limit_a - self.no_load_current, 0.0) / (a * kv))
+            )
         return np.where(c < 0, omega, 0.0)
 
     def thrust(self, omega: np.ndarray | float) -> np.ndarray:
@@ -162,6 +170,15 @@ class RotorModel:
         motor = self.current(u, voltage, omega)
         return u * motor + self.esc_loss(u, voltage) / max(voltage, 1e-3)
 
+    def limited_throttle(self, throttle, voltage: float, omega):
+        """The duty the ESC really applies: capped where the phase current hits its limit."""
+        if self.phase_limit_a is None:
+            return throttle
+        cap = (np.asarray(omega) / self.kv_rad + self.phase_limit_a * self.resistance) / max(
+            voltage, 1e-3
+        )
+        return np.minimum(throttle, cap) if np.ndim(throttle) else float(min(throttle, cap))
+
     def max_thrust(self, voltage: float) -> float:
         return float(self.thrust(self.steady_omega(1.0, voltage)))
 
@@ -177,9 +194,10 @@ class RotorModel:
     def operating_point(self, throttle: float, voltage: float) -> dict[str, float]:
         """Steady-state numbers for one motor (static air): calculator and tests."""
         omega = float(self.steady_omega(throttle, voltage))
-        current = float(self.current(throttle, voltage, np.array(omega)))
-        esc = float(self.esc_loss(throttle, voltage))
-        battery = throttle * current + esc / max(voltage, 1e-3)
+        u = self.limited_throttle(throttle, voltage, omega)
+        current = float(self.current(u, voltage, np.array(omega)))
+        esc = float(self.esc_loss(u, voltage))
+        battery = u * current + esc / max(voltage, 1e-3)
         return {
             "throttle": throttle,
             "omega": omega,

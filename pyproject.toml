@@ -46,3 +46,5 @@ ignore = ["RUF001", "RUF002", "RUF003", "N806"]  # N806: R for rotation matrices
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["N802", "N806"]
+# Bilingual user-facing messages and reference tables: long lines read better unbroken.
+"src/drone_sim/build/*" = ["E501"]

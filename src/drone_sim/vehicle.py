@@ -27,7 +27,7 @@ from drone_sim.fc.controller import (
     VelocitySetpoint,
 )
 from drone_sim.physics.wind import WindConfig
-from drone_sim.physics.world import DroneSim, DroneState
+from drone_sim.physics.world import BROWNOUT, DroneSim, DroneState
 from drone_sim.sensors.estimator import StateEstimator
 
 
@@ -112,7 +112,7 @@ class Vehicle:
 
     def cycle_mode(self) -> None:
         """Pilot mode switch: cycles the manual modes only."""
-        modes = list(PILOT_MODES)
+        modes = [m for m in PILOT_MODES if m in self.fc.available_modes]
         nxt = modes[(modes.index(self.mode) + 1) % len(modes)] if self.mode in modes else modes[1]
         self.set_mode(nxt)
 
@@ -130,7 +130,11 @@ class Vehicle:
         self.fc.set_velocity(VelocitySetpoint(vx, vy, vz, yaw_rate, time=self._state.time))
 
     def reset(self) -> None:
-        mode = self.fc.mode if self.fc.mode in PILOT_MODES else FlightMode.ALT_HOLD
+        avail = self.fc.available_modes
+        if self.fc.mode in PILOT_MODES and self.fc.mode in avail:
+            mode = self.fc.mode
+        else:
+            mode = FlightMode.ALT_HOLD if FlightMode.ALT_HOLD in avail else FlightMode.ANGLE
         self.sim.reset()
         self.fc.reset()
         self.fc.mode = mode
@@ -148,9 +152,15 @@ class Vehicle:
             throttle = self.fc.update(self._estimate, self.sticks, self.dt)
             self.sim.step(throttle)
             if self.sim.events:
-                for _, text in self.sim.events:
+                for t, text in self.sim.events:
+                    if text.startswith(BROWNOUT):
+                        mode = self.fc.mode
+                        self.fc.brownout(t)
+                        self.fc.mode = mode
                     self.fc.say(text)
                 self.sim.events.clear()
+            if not self.sim.supply_ok:
+                self.fc.supply_low(self.sim.time)
             self._state = self.sim.state()
             self._estimate = self.estimator.estimate(self._state)
         return self._state

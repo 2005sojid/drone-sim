@@ -1,8 +1,10 @@
-"""Command line: ``drone-sim fly | land | info | profiles | joystick``."""
+"""Command line: ``drone-sim fly | land | info | build | profiles | joystick``."""
 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import os
 import sys
 import time
 
@@ -157,6 +159,60 @@ def cmd_info(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_build(args: argparse.Namespace) -> int:
+    from pathlib import Path
+
+    from drone_sim.build import evaluate, load_build, profile_is_untouched, write_profile
+    from drone_sim.build.report import format_build_report
+    from drone_sim.config import PROFILES_DIR
+
+    spec = load_build(args.spec)
+    if args.out is not None:
+        out_path = Path(args.out)
+        if not args.out.strip() or args.out.endswith(("/", "\\")) or out_path.is_dir():
+            raise ConfigError(f"--out {args.out!r} is a folder: give a file, e.g. my_drone.yaml")
+        if out_path.suffix.lower() not in (".yaml", ".yml"):
+            raise ConfigError(f"--out {args.out!r}: give a .yaml file, e.g. my_drone.yaml")
+    result = evaluate(
+        spec,
+        samples=args.samples,
+        fly=not args.no_fly,
+        ambient_c=args.temp,
+        seed=args.seed,
+        workers=min(8, os.cpu_count() or 1),
+    )
+    out = args.out
+    if out is None and result.verdict != "fail":
+        out = str(PROFILES_DIR / f"{spec.name}.yaml")
+    note = None
+    if out:
+        target = Path(out)
+        if target.exists() and not profile_is_untouched(target) and not args.force:
+            note = (
+                f"not written: {target} exists and was not made by `drone-sim build`, or was "
+                "edited since (use --out another.yaml, or --force to replace it)"
+            )
+            out = None
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            write_profile(result, target)
+    print(
+        format_build_report(
+            result.assembly,
+            result.profile,
+            result.nominal,
+            result.spreads,
+            result.checks,
+            result.flight,
+            lang=args.lang,
+            profile_path=out,
+        )
+    )
+    if note:
+        print(note)
+    return 0 if result.verdict != "fail" else 2
+
+
 def cmd_profiles(_: argparse.Namespace) -> int:
     for name in list_profiles():
         cfg = load_profile(name)
@@ -286,6 +342,25 @@ def build_parser() -> argparse.ArgumentParser:
     _temp_arg(info)
     info.set_defaults(func=cmd_info)
 
+    build = sub.add_parser(
+        "build",
+        help="drone constructor: will these parts fly? (spec of characteristics, builds/*.yaml)",
+    )
+    build.add_argument("spec", help="build name in builds/ or path to a YAML file")
+    build.add_argument(
+        "--out",
+        help="write the simulator profile here (default drones/NAME.yaml, only if it will work)",
+    )
+    build.add_argument(
+        "--force", action="store_true", help="replace an existing profile not made by build"
+    )
+    build.add_argument("--lang", choices=["en", "ru"], default="en")
+    build.add_argument("--samples", type=int, default=40, help="Monte Carlo draws (0 = none)")
+    build.add_argument("--no-fly", action="store_true", help="skip the simulated test flight")
+    build.add_argument("--seed", type=int, default=0)
+    _temp_arg(build)
+    build.set_defaults(func=cmd_build)
+
     prof = sub.add_parser("profiles", help="list shipped drone profiles")
     prof.set_defaults(func=cmd_profiles)
 
@@ -296,6 +371,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        # Russian reports on a Windows console with a legacy code page.
+        with contextlib.suppress(AttributeError, ValueError):
+            stream.reconfigure(encoding="utf-8")
     parser = build_parser()
     args = parser.parse_args(argv)
     if not getattr(args, "func", None):

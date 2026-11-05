@@ -21,7 +21,7 @@ import pygame
 from drone_sim.app.ui import T, Ui
 from drone_sim.fc.controller import FlightMode, Sticks
 from drone_sim.input.keyboard import HELP_LINES
-from drone_sim.physics.battery import CELL_EMPTY_V
+from drone_sim.physics.battery import EMPTY_V
 from drone_sim.vehicle import Vehicle
 
 HUD_MODES = ("full", "minimal", "off")
@@ -284,7 +284,8 @@ class Hud:
     @staticmethod
     def _battery_color(v: Vehicle):
         cell = v.state.battery_voltage / v.cfg.battery.cells
-        return T.green if cell > 3.7 else (T.yellow if cell > CELL_EMPTY_V else T.red)
+        empty = EMPTY_V[v.cfg.battery.chemistry]
+        return T.green if cell > empty + 0.2 else (T.yellow if cell > empty else T.red)
 
     def _battery(self, surf, f: HudFrame) -> int:
         ui, v = self.ui, f.vehicle

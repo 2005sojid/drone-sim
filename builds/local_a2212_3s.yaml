@@ -1,0 +1,44 @@
+# Built from parts sold in an ordinary Tashkent electronics shop (electron.uz, checked
+# 2026-11-05; prices in UZS, ~12 700 UZS = 1 USD):
+#   4 x A2212 1000KV motor        4 x 85 000      4 x ESC 30A (2-3S, BEC 5V 2A)  4 x 70 000
+#   LiPo 3S 1500 mAh 100C           250 000       props 8045, 2 pairs            2 x 15 000
+#   NodeMCU ESP32                    68 000       GY-521 MPU6050                     25 000
+#   ~993 000 UZS (~78 USD) + a home-made frame + wires / XT60 + a 3S balance charger.
+# Frame: two crossed 12 mm plywood / aluminium arms, 400 mm motor to motor (weigh yours!).
+name: local_a2212_3s
+description: 400 mm quad from Arduino-shop parts, ESP32 + MPU6050, A2212 1000KV, 3S 1500
+budget_usd: 200
+
+frame:
+  layout: quad_x
+  motor_spacing_mm: 400        # diagonal, motor shaft to motor shaft
+  material: plywood            # weigh it and put mass_g here
+  body_size_mm: [110, 90, 40]
+  leg_height_mm: 60
+
+motor:
+  type: brushless
+  size: "2212"                 # stator 22 x 12 mm
+  kv: 1000
+  mass_g: 52                   # A2212/13T datasheet: 52.7 g
+  max_current_a: 12            # datasheet: 13 A for 60 s
+
+propeller:
+  size: "8045"                 # 8 x 4.5 in; 1045 gives more thrust but more current
+
+battery:
+  chemistry: lipo
+  cells: 3
+  capacity_mah: 1500
+  c_rating: 100                # labels exaggerate; the model uses typical resistance
+
+driver:
+  preset: esc_30a              # 30 A, 2-3S, BEC 5 V 2 A
+
+controller:
+  board: esp32_devkit
+  powered_from: bec            # 5 V from one ESC's BEC into the DevKit's 5V pin
+  imu: mpu6050
+  baro: true                   # BMP280 (1 g): altitude hold
+  capacitor_uf: 100
+  soft_mounted: true

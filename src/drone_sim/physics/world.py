@@ -33,6 +33,7 @@ VRS_THRUST_LOSS = 0.3  # mean thrust lost deep in the vortex ring state
 VRS_FLUCTUATION = 0.15  # and how much it flickers, per rotor (1 sigma)
 VRS_NOISE_TAU_S = 0.15
 BATTERY_WARN_C = (60.0, 75.0)
+BROWNOUT = "flight controller brownout reset"
 
 
 @dataclass
@@ -103,12 +104,13 @@ class DroneSim:
         self.rho = air_density(ambient_c)
         self.seed = seed
         self.airframe = Airframe.from_config(cfg)
+        self.n = self.airframe.motor_count
         self.rotors = RotorModel.from_config(cfg, ambient_c)
         self.model = mujoco.MjModel.from_xml_string(build_mjcf(cfg, timestep), scene_assets())
         self.wind_cfg = wind
         # Induced velocity in hover: the scale of the vortex ring state.
         self._v_hover = float(
-            induced_velocity(cfg.mass_kg * 9.81 / 4, math.pi * self.rotors.radius**2, self.rho)
+            induced_velocity(cfg.mass_kg * 9.81 / self.n, math.pi * self.rotors.radius**2, self.rho)
         )
         # Electronics draw. The Vehicle updates it from the onboard computer's actual load.
         self.avionics_power_w = cfg.avionics_power_w
@@ -120,7 +122,7 @@ class DroneSim:
 
         hx, hy, hz = self.airframe.body_half
         # Drag areas: body box plus a share of the rotor discs (blade flapping / disc drag).
-        disc = math.pi * self.rotors.radius**2 * 4
+        disc = math.pi * self.rotors.radius**2 * self.n
         self._cda = np.array(
             [
                 1.05 * (4 * hy * hz) + 0.05 * disc,
@@ -140,13 +142,19 @@ class DroneSim:
         self.battery = Battery(self.cfg.battery, ambient_c=self.ambient_c)
         self.thermal = PowertrainThermal(self.cfg, self.rotors, self.ambient_c)
         self.events: list[tuple[float, str]] = []  # failures and warnings for the pilot
-        self._vrs_noise = np.zeros(4)
+        n = self.n
+        self._vrs_noise = np.zeros(n)
         self.vrs = 0.0
-        self.omega = np.zeros(4)
-        self.throttle = np.zeros(4)
-        self.thrusts = np.zeros(4)
+        self.omega = np.zeros(n)
+        self.motor_current = np.zeros(n)
+        self.throttle = np.zeros(n)
+        self.thrusts = np.zeros(n)
         self.crashed = False
         self.crash_reason = ""
+        self.brownouts = 0  # flight-controller resets from a sagging supply
+        self._supply_ok = True
+        self._esc_cmd = np.zeros(n)
+        self._esc_next = 0.0
         self._flipped_for = 0.0
         self._prev_speed = 0.0
         self._in_contact = self._touching()
@@ -161,11 +169,22 @@ class DroneSim:
 
     # ---- physics step ------------------------------------------------------------------
     def step(self, throttle: np.ndarray) -> None:
-        """Advance one timestep with ESC commands ``throttle`` (4 values, 0..1)."""
-        u = np.zeros(4) if self.crashed else clip(np.asarray(throttle, float), 0.0, 1.0)
+        """Advance one timestep with ESC commands ``throttle`` (one per motor, 0..1)."""
+        u = np.zeros(self.n) if self.crashed else clip(np.asarray(throttle, float), 0.0, 1.0)
+        hz = self.cfg.esc.update_hz
+        if hz:
+            # The ESC acts on the last pulse it received: a 50 Hz servo signal holds each
+            # command for 20 ms, a lag the attitude loop has to live with.
+            if self.time + 1e-9 >= self._esc_next:
+                self._esc_cmd = u
+                self._esc_next = max(self._esc_next + 1.0 / hz, self.time)
+            u = self._esc_cmd
         u = u * self.thermal.working  # a burned motor or a dead ESC does nothing
         self.throttle = u
         d, dt, rot = self.data, self.dt, self.rotors
+        # ESC startup / ramp-up: the duty is held where the phase current stays at the
+        # limit until the back-EMF of the spinning motor catches up.
+        u = rot.limited_throttle(u, self.battery.voltage, self.omega)
 
         R = d.xmat[self.body_id].reshape(3, 3)
         pos = d.xpos[self.body_id]
@@ -185,7 +204,7 @@ class DroneSim:
         self.omega += (omega_ss - self.omega) * alpha
 
         # Height of each rotor above the ground plane, for ground effect.
-        motors_body = np.column_stack([self.airframe.motor_xy, np.zeros(4)])
+        motors_body = np.column_stack([self.airframe.motor_xy, np.zeros(self.n)])
         rotor_z = pos[2] + motors_body @ R[2, :]
         thrust = rot.thrust(self.omega) * kt_f * ground_effect_factor(rotor_z, rot.radius)
         thrust *= self._vortex_ring(float(-v_b[2]), float(np.hypot(v_b[0], v_b[1])), dt)
@@ -193,6 +212,7 @@ class DroneSim:
         q_drag = rot.drag_torque(self.omega) * kq_f
 
         motor_current = rot.current(u, voltage, self.omega)
+        self.motor_current = motor_current
         battery_current = float(np.sum(rot.battery_current(u, voltage, self.omega)))
         battery_current += self.avionics_power_w / max(voltage, 1e-3)
         was_hot = self.battery.temp_c
@@ -202,6 +222,7 @@ class DroneSim:
                 self._event(f"battery hot: {limit:.0f} C")
         for text in self.thermal.step(dt, u, voltage, self.omega, motor_current, thrust, airspeed):
             self._event(text)
+        self._check_supply()
 
         # Body-frame wrench.
         x, y = self.airframe.motor_xy[:, 0], self.airframe.motor_xy[:, 1]
@@ -227,15 +248,31 @@ class DroneSim:
     def _vortex_ring(self, descent: float, lateral: float, dt: float) -> np.ndarray:
         """Per-rotor thrust multiplier in the vortex ring state: a loss plus buffeting."""
         a = math.exp(-dt / VRS_NOISE_TAU_S)
-        self._vrs_noise = a * self._vrs_noise + math.sqrt(1 - a * a) * self._rng.standard_normal(4)
+        noise = self._rng.standard_normal(self.n)
+        self._vrs_noise = a * self._vrs_noise + math.sqrt(1 - a * a) * noise
         self.vrs = vortex_ring_severity(descent, lateral, self._v_hover)
         if self.vrs <= 0.0:
-            return np.ones(4)
+            return np.ones(self.n)
         loss = self.vrs * (VRS_THRUST_LOSS + VRS_FLUCTUATION * self._vrs_noise)
         return np.clip(1.0 - loss, 0.3, 1.1)
 
     def _event(self, text: str) -> None:
         self.events.append((self.time, text))
+
+    def _check_supply(self) -> None:
+        """Flight-controller brownout: its regulator's input sank below what it needs."""
+        limit = self.cfg.fc.brownout_v
+        if limit <= 0:
+            return
+        ok = self.battery.voltage >= limit
+        if self._supply_ok and not ok:
+            self.brownouts += 1
+            self._event(f"{BROWNOUT}: battery {self.battery.voltage:.2f} V < {limit:.2f} V")
+        self._supply_ok = ok
+
+    @property
+    def supply_ok(self) -> bool:
+        return self._supply_ok
 
     # ---- helpers -----------------------------------------------------------------------
     def _linear_velocity_world(self) -> np.ndarray:

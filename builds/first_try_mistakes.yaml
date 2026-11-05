@@ -1,0 +1,31 @@
+# What a first shopping trip often looks like: every part "fits" on paper. The constructor
+# should flag each trap: an IRF520 module (not a logic-level MOSFET), a DevKit whose AMS1117
+# regulator browns out from 1S, a gadget LiPo without a C rating, and no flyback diodes.
+name: first_try_mistakes
+description: typical first attempt with Arduino-shop parts (deliberately wrong)
+
+frame:
+  layout: quad_x
+  motor_spacing_mm: 130
+  material: plywood
+
+motor:
+  type: brushed
+  size: "8520"
+  voltage_v: 3.7
+  no_load_rpm: 50000
+
+propeller:
+  diameter_mm: 65
+
+battery:
+  chemistry: lipo
+  cells: 1
+  capacity_mah: 500            # "3.7 V 500 mAh" gadget pouch cell, no C rating
+
+driver:
+  preset: irf520_module
+
+controller:
+  board: esp32_devkit          # NodeMCU-32: AMS1117 regulator
+  imu: mpu6050

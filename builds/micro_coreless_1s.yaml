@@ -1,0 +1,41 @@
+# A 1S brushed micro quad in the ESP-Drone class, ~35-50 USD. Coreless 8520 motors and
+# 65 mm props were NOT found in the Tashkent shop checked (electron.uz, 2026-11-05):
+# order them online, or check roboshop.uz in person.
+name: micro_coreless_1s
+description: 1S micro, ESP32-S3 SuperMini, 8520 coreless motors, AO3400 MOSFETs
+budget_usd: 50
+
+frame:
+  layout: quad_x
+  motor_spacing_mm: 120        # props 65 mm: 120 mm diagonal leaves ~20 mm between tips
+  material: pla                # 3D-printed; weigh it
+  mass_g: 12
+  body_size_mm: [50, 30, 12]
+  leg_height_mm: 8
+
+motor:
+  type: brushed
+  size: "8520"                 # 8.5 x 20 mm can
+  voltage_v: 3.7
+  no_load_rpm: 50000           # from the listing
+
+propeller:
+  diameter_mm: 65
+  blades: 2
+
+battery:
+  chemistry: lipo
+  cells: 1
+  capacity_mah: 600
+  c_rating: 25
+
+driver:
+  preset: ao3400               # logic-level MOSFET, low side
+  flyback_diode: true          # SS14 across each motor
+
+controller:
+  board: esp32_s3_mini
+  regulator: me6211            # low-dropout: works down to ~3.2 V
+  imu: mpu6050
+  capacitor_uf: 100
+  soft_mounted: true

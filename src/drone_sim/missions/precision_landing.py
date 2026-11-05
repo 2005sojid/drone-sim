@@ -126,6 +126,11 @@ class PrecisionLanding:
         params: LandingParams | None = None,
         seed: int = 0,
     ) -> None:
+        if FlightMode.GUIDED not in vehicle.fc.available_modes:
+            raise ValueError(
+                "precision landing needs GUIDED mode: an altitude sensor (barometer or "
+                "rangefinder) and GPS or optical flow (profile 'sensors' section)"
+            )
         self.v = vehicle
         self.vision = pipeline
         self.cmd = channel

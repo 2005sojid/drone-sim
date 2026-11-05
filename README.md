@@ -7,7 +7,7 @@
 A hardware-agnostic quadcopter simulator: motors, propellers, battery and onboard computer
 are parameters, not assumptions. The physics follows from the parts you pick.
 
-[Русская версия](README.ru.md) · [How it works](docs/how-it-works.md) · [Precision landing](docs/precision-landing.md) · [Choosing hardware](docs/hardware.md) · [Performance & laptops](docs/performance.md)
+[Русская версия](README.ru.md) · [Drone constructor](docs/constructor.md) · [How it works](docs/how-it-works.md) · [Precision landing](docs/precision-landing.md) · [Choosing hardware](docs/hardware.md) · [Performance & laptops](docs/performance.md)
 
 ![demo flight](docs/media/demo.gif)
 
@@ -65,7 +65,17 @@ a Pixhawk, an F405 board or an ESP32.
   hover throttle and current, ESC losses, compute share of the power budget, flight time
   (a hover flown with the battery model), motor / ESC / pack temperatures, and warnings
   when a motor, ESC or pack is over its rating. `--temp 0` for a winter day.
-- Runs natively on **Windows**, Linux and macOS. 170+ tests, CI on every push.
+- **Drone constructor:** `drone-sim build` takes a drone described by shop-listing
+  characteristics (motor size and rpm, prop diameter, battery cells / mAh / C, MOSFET or
+  ESC, ESP32 board and regulator), estimates the rest with honest uncertainty, and tells
+  you whether it will fly. It checks the electronics: a MOSFET that will not open from a
+  3.3 V pin, an ESP32 that resets when the battery sags, a battery that cannot give the
+  current, props that hit each other. It reports thrust-to-weight, hover current and flight
+  time as a 10–90 % range, test-flies the drone in the simulator and writes a profile.
+  [Details and accuracy](docs/constructor.md).
+- **Any rotor layout:** quad, hexa, octo (X or +) or your own motor positions; the mixer
+  is checked for controllability.
+- Runs natively on **Windows**, Linux and macOS. 330+ tests.
 
 <table>
 <tr>
@@ -98,6 +108,7 @@ drone-sim fly --mode angle            # self-levelling, manual throttle
 drone-sim fly --input rc              # USB RC transmitter
 drone-sim fly --view fpv              # start in the onboard camera
 drone-sim info quad450_jetson         # will it fly, for how long?
+drone-sim build micro_coreless_1s     # from shop-listing characteristics to a verdict
 drone-sim profiles                    # shipped profiles
 drone-sim joystick                    # show live axes, to map a transmitter
 drone-sim fly --wind 5 --gust 1.5             # gusty day
@@ -147,9 +158,16 @@ adds its own ±5–10 %. [Details](docs/propulsion-validation.md).</sub>
 
 ## Describe your own drone
 
-Copy a profile from [`drones/`](drones) and edit it. Every field is a real part:
+Not sure of the motor resistance or the prop coefficients? Describe the parts the way the
+shop lists them and let [the constructor](docs/constructor.md) estimate the rest:
+`drone-sim build my_build.yaml` (examples in [`builds/`](builds)). It writes a full
+profile to `drones/`.
+
+If you know the parameters, copy a profile from [`drones/`](drones) and edit it. Every
+field is a real part:
 
 ```yaml
+frame:     { layout: quad_x, motor_spacing_mm: 225, mass_g: 130 }   # hex_x, octo_x, custom ...
 motor:     { kv: 2430, resistance_mohm: 64, no_load_current_a: 1.0, time_constant_ms: 15, mass_g: 34 }
 esc:       { name: 4-in-1 45A, current_a: 45, burst_a: 55 }   # loss_k: from a bench test, optional
 propeller: { diameter_in: 5.1, pitch_in: 4.3, blades: 3, mass_g: 4.5 }   # ct/cp: from a bench test
@@ -209,6 +227,7 @@ Details, equations and design choices: [docs/how-it-works.md](docs/how-it-works.
 - [x] **1. Manual flight**: physics from parts, built-in FC, keyboard/gamepad/RC, HUD, calculator
 - [x] **2. Precision landing** on an ArUco marker with the downward camera, plus the realism
   under it: wind and gusts, estimator errors, camera degradation, compute and link timing
+- [x] **Drone constructor**: shop-listing characteristics → checks, ranges, test flight, profile
 - [ ] **3. Object tracking**: YOLO + tracker, keep the target in frame and follow it
   (the YOLO11n benchmarks are already in the profiles)
 - [ ] **4. Real firmware in the loop**: ArduPilot SITL via its JSON physics interface, PX4, Betaflight-style RC control
@@ -227,15 +246,23 @@ Details, equations and design choices: [docs/how-it-works.md](docs/how-it-works.
   estimates (±20 K).
 - Compute timing comes from published benchmarks, scaled by pixel count. Thermal
   throttling and CPU contention with other processes are not modelled.
+- The constructor's estimates for parts nobody measured are ±10–25 % on thrust and power;
+  the report shows the range. Its coreless-motor prop class is fitted to only three tests.
+  Frame flex, ESC firmware quirks and bad connectors are not modelled.
+  [Details](docs/constructor.md#how-close-it-is).
 - Lighting is fixed (no sun glare, no dusk); wind does not interact with obstacles.
 
 ## Development
 
 ```powershell
 pip install -e ".[dev]"
-pytest              # 170+ tests: models, controller, sensors, CV, HUD, full landings per profile
-ruff check src tests
+git config core.hooksPath .githooks   # once: run the checks before every push
+python scripts/check.py                # lint, format, 330+ tests, a smoke landing (~3 min)
+python scripts/check.py --quick        # lint and format only
 ```
+
+There is no hosted CI: the same checks run locally, and the pre-push hook refuses a push
+that fails them.
 
 ## License
 

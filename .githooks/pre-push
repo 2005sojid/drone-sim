@@ -1,0 +1,8 @@
+#!/bin/sh
+# Runs the full local check before every push (GitHub Actions is not used: see
+# scripts/check.py). Skip once with: git push --no-verify
+root=$(git rev-parse --show-toplevel)
+if [ -x "$root/.venv/Scripts/python.exe" ]; then py="$root/.venv/Scripts/python.exe"
+elif [ -x "$root/.venv/bin/python" ]; then py="$root/.venv/bin/python"
+else py=python; fi
+exec "$py" "$root/scripts/check.py"

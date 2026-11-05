@@ -24,6 +24,9 @@ import numpy as np
 from drone_sim.config import SensorsConfig
 from drone_sim.physics.world import DroneState
 
+# Residual vertical accelerometer bias after calibration (MPU6050 class), 1 sigma [E].
+INERTIAL_BIAS_MPS2 = 0.08
+
 
 class _GaussMarkov:
     """Correlated noise with standard deviation ``sigma`` and correlation time ``tau``."""
@@ -110,6 +113,8 @@ class StateEstimator:
         self._gps_vel = _GaussMarkov(cfg.gps_vel_noise_mps, 1.5, 2, r)
         self._flow_vel = _GaussMarkov(1.0, 0.5, 2, r)  # scaled by height below
         self._flow_drift = np.zeros(2)
+        # No barometer, above the rangefinder: height from the accelerometer alone.
+        self._inertial = None  # [bias m/s^2, velocity error m/s, height error m]
         self._last_t: float | None = None
 
     @property
@@ -144,16 +149,31 @@ class StateEstimator:
         gyro = truth.angular_velocity + self.rng.standard_normal(3) * math.radians(c.gyro_noise_dps)
 
         # Vertical: rangefinder close to the ground, barometer above it.
+        # (Random draws stay in their original order: baro, rangefinder, vz.)
         alt_err = float(self._baro.step(dt)[0]) if dt else float(self._baro.value[0])
-        if self._rangefinder_ok(truth.altitude):
+        in_range = self._rangefinder_ok(truth.altitude)
+        if in_range:
             alt_err = 0.02 * self.rng.standard_normal()
-        vz = truth.velocity[2] + float(self._vz.step(dt)[0] if dt else self._vz.value[0])
+            self._inertial = None
+        vz_err = float(self._vz.step(dt)[0] if dt else self._vz.value[0])
+        if not in_range and not c.baro and c.rangefinder_max_m > 0:
+            # Nothing measures height up here: the accelerometer's residual bias (~0.08 m/s^2
+            # after calibration, MPU6050 class) integrates twice, a drift that grows ~t^2.
+            if self._inertial is None:
+                self._inertial = [INERTIAL_BIAS_MPS2 * float(self.rng.standard_normal()), 0.0, 0.0]
+            b = self._inertial
+            b[1] += b[0] * dt
+            b[2] += b[1] * dt
+            alt_err, vz_err = b[2], vz_err + b[1]
+        vz = truth.velocity[2] + vz_err
 
         # Horizontal velocity and position.
         if c.velocity_source == "gps":
             vel_xy, pos_xy = self._gps(truth, dt)
-        else:
+        elif c.velocity_source == "flow":
             vel_xy, pos_xy = self._flow(truth, rot_err, dt)
+        else:  # IMU only: no horizontal estimate; the FC does not use one (ANGLE / ALT_HOLD)
+            vel_xy, pos_xy = truth.velocity[:2], truth.position[:2]
 
         position = np.array([pos_xy[0], pos_xy[1], truth.position[2] + alt_err])
         velocity = np.array([vel_xy[0], vel_xy[1], vz])
