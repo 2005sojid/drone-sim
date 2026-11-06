@@ -16,6 +16,11 @@ drone-sim fly                                     # fly manually, press G for th
 
 Any stick movement during the mission hands control back to you (`ALT_HOLD`).
 
+The same mission lands on a plain helipad with a classical or a learned detector
+(`--detector classic-edges`, `--detector yolo-pico`, your own `.onnx`), and `--cv-on` moves
+the vision onto another board (`ground`, `esp32`, `esp32s3`, `esp32p4`, `pizero2w`). That
+comparison has its own page: [Vision: classical CV vs YOLO](vision.md).
+
 ![precision landing](media/precision_landing.gif)
 
 ## What is modelled, and why it matters
@@ -163,9 +168,10 @@ table above is measured after the fixes.
 
 ## Plugging in your own detector
 
-The landing logic only needs a `TargetObservation` (offset to the target in world axes
-plus the capture time). To try something else, such as AprilTag, a learned detector or
-an IR beacon, replace `ArucoDetector.observe` in
-[`perception/aruco.py`](../src/drone_sim/perception/aruco.py). Then add your board's
-timing for it in the profile under `compute.benchmarks`, and the pipeline schedules it
-like the real thing.
+A trained YOLO model plugs in without code: `--detector path/to/model.onnx`
+([how](vision.md#training-a-model-your-own-too)). For anything else (AprilTag, an IR
+beacon...): the landing logic only needs a `TargetObservation` (offset to the target in
+world axes plus the capture time). Add your detector to `Seeker` in
+[`perception/target.py`](../src/drone_sim/perception/target.py), with a `cost_ms(device)`
+that says how long a frame takes on a board, and the pipeline schedules it like the real
+thing.

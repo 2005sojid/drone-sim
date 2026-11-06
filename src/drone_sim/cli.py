@@ -83,11 +83,16 @@ def cmd_land(args: argparse.Namespace) -> int:
     """Precision landing: one run in the window, or many headless runs with statistics."""
     import numpy as np
 
+    from drone_sim.companion.devices import with_cv_on
     from drone_sim.missions.precision_landing import run_landing
     from drone_sim.vehicle import Vehicle
 
-    cfg = load_profile(args.profile)
+    cfg = with_cv_on(load_profile(args.profile), args.cv_on)
     _describe(cfg)
+    _check_detector(cfg, args.detector)
+    where = cfg.compute.name if cfg.compute is not None else f"the ground PC over {cfg.link.type}"
+    print(f"looking for: {'ArUco marker' if args.detector == 'aruco' else 'helipad'} "
+          f"with {args.detector}, on {where}")  # fmt: skip
     wind = _wind(args)
     print(
         f"wind {wind.speed_mps:.1f} m/s from {wind.direction_deg:.0f} deg, "
@@ -98,7 +103,7 @@ def cmd_land(args: argparse.Namespace) -> int:
 
         FlightApp(
             AppOptions(
-                profile=args.profile,
+                profile=cfg,
                 input="keyboard",
                 size=args.size,
                 quality=args.quality,
@@ -112,6 +117,7 @@ def cmd_land(args: argparse.Namespace) -> int:
                 seed=args.seed,
                 ambient_c=args.temp,
                 mission="precision-landing",
+                detector=args.detector,
                 exit_when_done=True,
                 duration=args.max_time,
             )
@@ -122,7 +128,7 @@ def cmd_land(args: argparse.Namespace) -> int:
     for i in range(args.runs):
         seed = args.seed + i
         vehicle = Vehicle(cfg, wind=wind, sensors=args.sensors, seed=seed, ambient_c=args.temp)
-        r = run_landing(vehicle, seed=seed, max_time=args.max_time)
+        r = run_landing(vehicle, seed=seed, max_time=args.max_time, detector=args.detector)
         reports.append(r)
         print(f"run {i + 1:3d} (seed {seed}): {r.summary()}")
         if args.verbose:
@@ -213,6 +219,64 @@ def cmd_build(args: argparse.Namespace) -> int:
     return 0 if result.verdict != "fail" else 2
 
 
+def cmd_dataset(args: argparse.Namespace) -> int:
+    """Labelled helipad frames in the YOLO / ultralytics format, for training a detector."""
+    from pathlib import Path
+
+    import yaml
+
+    from drone_sim.perception.dataset import generate, write_yolo
+
+    out = Path(args.out)
+    profiles = [load_profile(n) for n in args.profiles.split(",")]
+    for split, n, seed, holdout in (
+        ("train", args.frames, args.seed, False),
+        ("val", args.val, args.seed + 1, False),
+        ("test_unseen", args.val if args.holdout else 0, args.seed + 2, True),
+    ):
+        if n <= 0:
+            continue
+        made = write_yolo(generate(profiles, n, seed, holdout=holdout), out, split)
+        print(f"{split}: {made} frames -> {out / 'images' / split}")
+    data = {"path": str(out.resolve()), "train": "images/train", "val": "images/val",
+            "names": {0: "helipad"}}  # fmt: skip
+    if args.holdout:
+        data["test"] = "images/test_unseen"
+    (out / "data.yaml").write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    print(f"dataset description: {out / 'data.yaml'}")
+    return 0
+
+
+def _check_detector(cfg, detector: str) -> None:
+    """A missing or broken model, or one too big for the board: an error now, not a window
+    that waits for a mission that cannot start."""
+    from drone_sim.companion.devices import device_from_compute
+    from drone_sim.perception.target import ARUCO, HELIPAD, Seeker
+
+    seeker = Seeker(detector, ARUCO if detector == "aruco" else HELIPAD, 0.0)
+    why = seeker.check_fits(device_from_compute(cfg.cv_compute, cfg.cv_onboard))
+    if why:
+        raise ConfigError(why)
+
+
+def cmd_cv_bench(args: argparse.Namespace) -> int:
+    """Helipad detectors side by side: accuracy on fresh frames, speed on each board."""
+    from pathlib import Path
+
+    from drone_sim.perception.bench import format_results, run, to_json
+
+    if args.detectors and "aruco" in args.detectors:
+        print("cv-bench compares helipad detectors; aruco looks for a different target")
+        return 2
+    kw = {"detectors": args.detectors} if args.detectors else {}
+    results = run(frames=args.frames, seed=args.seed, **kw)
+    print(format_results(results))
+    if args.json:
+        Path(args.json).write_text(to_json(results) + "\n", encoding="utf-8")
+        print(f"\nwritten: {args.json}")
+    return 0
+
+
 def cmd_profiles(_: argparse.Namespace) -> int:
     for name in list_profiles():
         cfg = load_profile(name)
@@ -286,6 +350,21 @@ def _temp_arg(g) -> None:
     )
 
 
+DETECTOR_CHOICES = ("aruco", "classic-threshold", "classic-edges", "yolo-pico", "yolo-yolo11n")
+CV_ON_CHOICES = ("profile", "ground", "esp32", "esp32s3", "esp32p4", "pizero2w")
+
+
+def _detector(s: str) -> str:
+    """A built-in detector, or your own YOLO model: a path to an .onnx file."""
+    if s in DETECTOR_CHOICES:
+        return s
+    if s.lower().endswith(".onnx"):
+        return "yolo-" + s
+    raise argparse.ArgumentTypeError(
+        f"{s!r}: choose from {', '.join(DETECTOR_CHOICES)}, or give a path to an .onnx model"
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="drone-sim", description="Hardware-agnostic quadcopter simulator."
@@ -321,9 +400,24 @@ def build_parser() -> argparse.ArgumentParser:
     fly.set_defaults(func=cmd_fly)
 
     land = sub.add_parser(
-        "land", help="autonomous precision landing on the ArUco marker (CV + real timing)"
+        "land",
+        help="autonomous precision landing on the ArUco marker or the helipad (CV + real timing)",
     )
     land.add_argument("profile", nargs="?", default=DEFAULT_PROFILE)
+    land.add_argument(
+        "--detector",
+        type=_detector,
+        default="aruco",
+        metavar="DETECTOR",
+        help=f"aruco (the ArUco marker), or one that finds the plain helipad: "
+        f"{', '.join(DETECTOR_CHOICES[1:])}, or your own model (path/to/model.onnx)",
+    )
+    land.add_argument(
+        "--cv-on",
+        choices=CV_ON_CHOICES,
+        default="profile",
+        help="run vision on: the profile's computer, the ground PC, or an added board",
+    )
     land.add_argument("--runs", type=int, default=1, help="N headless runs with statistics")
     land.add_argument("--headless", action="store_true", help="no window")
     land.add_argument("--max-time", type=float, default=150.0, help="give up after N seconds")
@@ -360,6 +454,37 @@ def build_parser() -> argparse.ArgumentParser:
     build.add_argument("--seed", type=int, default=0)
     _temp_arg(build)
     build.set_defaults(func=cmd_build)
+
+    ds = sub.add_parser(
+        "dataset", help="render labelled helipad frames (YOLO format) to train a detector"
+    )
+    ds.add_argument("--out", required=True, help="output folder")
+    ds.add_argument("--frames", type=int, default=6000, help="training frames")
+    ds.add_argument("--val", type=int, default=800, help="validation (and unseen-ground) frames")
+    ds.add_argument("--seed", type=int, default=100)
+    ds.add_argument(
+        "--holdout", action="store_true", help="also a test set on grounds never seen in training"
+    )
+    ds.add_argument(
+        "--profiles",
+        default="esp32_mini,quad5_pi5_hailo,quad450_jetson",
+        help="whose landing cameras to render with (comma-separated)",
+    )
+    ds.set_defaults(func=cmd_dataset)
+
+    bench = sub.add_parser(
+        "cv-bench", help="helipad detectors compared: accuracy, speed per board, memory fit"
+    )
+    bench.add_argument("--frames", type=int, default=600, help="test frames per ground set")
+    bench.add_argument("--seed", type=int, default=7000)
+    bench.add_argument("--json", help="also write the numbers to this file")
+    bench.add_argument(
+        "--detectors",
+        nargs="+",
+        type=_detector,
+        help="which ones (default: the four helipad detectors); your own: path/to/model.onnx",
+    )
+    bench.set_defaults(func=cmd_cv_bench)
 
     prof = sub.add_parser("profiles", help="list shipped drone profiles")
     prof.set_defaults(func=cmd_profiles)

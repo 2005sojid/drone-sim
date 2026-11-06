@@ -11,7 +11,7 @@ see its effect on flight time before buying it.
 
 | Option | Mass | Power | What it runs | Approx. price | Fits |
 |---|---|---|---|---|---|
-| ESP32-S3 | ~5 g | 0.5–1 W | flight control, simple vision; not YOLO | $5–10 | micro, CV on a PC over Wi-Fi |
+| ESP32-S3 | ~5 g | 0.5–1 W | flight control, classical vision (~6–8 fps at 320×240), a tiny YOLO at ~4.7 fps ([measured in the sim](vision.md)) | $5–10 | micro, or as a second, vision-only board |
 | Sipeed MaixCAM2 (camera + NPU) | ~15–20 g* | ~2.5 W | YOLO11n 640×640 ~110 FPS (vendor claim) | ~$70 | 3"–5", lightest real CV |
 | OAK-D Lite (camera + Myriad X + stereo) | 61 g | up to 4.5 W | detection on the camera + depth; needs a host | ~$150 | 5"–7" |
 | Raspberry Pi 5 + AI HAT+ (Hailo-8L, 13 TOPS) | ~70–90 g | ~8–11 W total | YOLOv8n ~30 FPS at 1080p, limited by the Pi | ~$130 | 5"–7", **the sweet spot** |

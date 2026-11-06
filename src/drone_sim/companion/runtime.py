@@ -17,9 +17,11 @@ import itertools
 from collections import deque
 from dataclasses import dataclass, field
 
+from drone_sim.companion.devices import device_from_compute
 from drone_sim.companion.hardware import ComputeUnit, Link
-from drone_sim.perception.aruco import ArucoDetector, TargetObservation
-from drone_sim.physics.scene import ARUCO_DICT, LANDING_MARKER_ID, LANDING_MARKER_SIZE_M
+from drone_sim.config import ConfigError
+from drone_sim.perception.aruco import TargetObservation
+from drone_sim.perception.target import ARUCO, HELIPAD, Seeker, Target
 from drone_sim.sensors.camera import CameraSensor, Frame
 from drone_sim.vehicle import Vehicle
 
@@ -54,9 +56,16 @@ class VisionResult:
 
 
 class VisionPipeline:
-    WORKLOAD = "aruco_vga_ms"
+    """``detector``: "aruco" (the ArUco marker), or a helipad detector: "classic-threshold",
+    "classic-edges", "yolo-pico", "yolo-yolo11n" (perception.target.DETECTORS)."""
 
-    def __init__(self, vehicle: Vehicle, seed: int = 0) -> None:
+    def __init__(
+        self,
+        vehicle: Vehicle,
+        seed: int = 0,
+        detector: str = "aruco",
+        target: Target | None = None,
+    ) -> None:
         cfg = vehicle.cfg
         cam = cfg.landing_camera
         if cam is None:
@@ -68,12 +77,17 @@ class VisionPipeline:
         self.cam_cfg = cam
         self.camera_name = "down" if cam is cfg.down_camera else "fpv"
         sim = vehicle.sim
-        self.camera = CameraSensor(sim.model, sim.data, cam, self.camera_name, sim.body_id, seed)
         self.onboard = cfg.cv_onboard
         self.compute = ComputeUnit(cfg.cv_compute, self.onboard)
+        self.target = target or (ARUCO if detector == "aruco" else HELIPAD)
+        self.device = device_from_compute(self.compute.cfg, self.onboard)
+        self.seeker = Seeker(detector, self.target, sim.airframe.rest_height)
+        why = self.seeker.check_fits(self.device)
+        if why:
+            raise ConfigError(why)
+        self.camera = CameraSensor(sim.model, sim.data, cam, self.camera_name, sim.body_id, seed)
         self.link = None if self.onboard else Link(cfg.link, seed + 7)
         self.fps = cam.fps if self.onboard else min(cam.fps, cfg.link.video_fps)
-        self.detector = ArucoDetector({LANDING_MARKER_ID: LANDING_MARKER_SIZE_M}, ARUCO_DICT)
         self.stats = PipelineStats()
         self.last_result: VisionResult | None = None
         self._next_capture = 0.0
@@ -145,8 +159,8 @@ class VisionPipeline:
         if not self.onboard and start - ready > 2.0 / self.fps:
             st.dropped_busy += 1
             return
-        done = self.compute.start(start, self.compute.latency(self.WORKLOAD, frame.pixels))
-        obs = self.detector.observe(frame)
+        obs = self.seeker.observe(frame)
+        done = self.compute.start(start, self.seeker.cost_ms(self.device) / 1000.0)
         st.processed += 1
         st.detections += obs is not None
         heapq.heappush(self._pending, (done, next(self._tie), VisionResult(done, frame, obs)))

@@ -3,6 +3,7 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 .venv/
+.venv-train/
 venv/
 /build/
 /dist/
@@ -18,3 +19,7 @@ recordings/
 Thumbs.db
 .vscode/
 .idea/
+/datasets/
+/runs/
+/yolo11n.pt
+/models/v1/

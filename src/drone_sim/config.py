@@ -253,6 +253,9 @@ class ComputeConfig:
     power_w: float  # under full CV load
     idle_power_w: float | None = None
     benchmarks: dict[str, float] = field(default_factory=dict)
+    # A board from drone_sim.companion.devices ("esp32s3", "esp32p4", ...): its timing
+    # model then prices classical CV and neural networks too, not just these benchmarks.
+    device: str | None = None
 
     @property
     def idle_w(self) -> float:
@@ -541,6 +544,10 @@ def parse_profile(raw: dict[str, Any], source: Path | None = None) -> DroneConfi
     compute = None
     if raw.get("compute") is not None:
         compute = _build(ComputeConfig, _section(raw, "compute", where), f"{where} [compute]")
+        if compute.device is not None:
+            from drone_sim.companion.devices import check_device  # (it imports this module)
+
+            check_device(compute)
     ground = GROUND_STATION
     if raw.get("ground_station") is not None:
         ground = _build(

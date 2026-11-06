@@ -1,0 +1,27 @@
+{
+  "model": "pico",
+  "architecture": "YOLO11 shrunk: {'depth_multiple': 0.33, 'width_multiple': 0.125, 'max_channels': 256}",
+  "classes": [
+    "helipad"
+  ],
+  "input_hw": [
+    192,
+    256
+  ],
+  "parameters": 810451,
+  "gflops": 0.2883,
+  "trained_from": "scratch",
+  "epochs": 150,
+  "train_imgsz": 256,
+  "train_minutes": 10.0,
+  "train_device": "NVIDIA GeForce RTX 5070 Ti",
+  "data": "drone-sim dataset (simulator frames, train grounds only)",
+  "val": {
+    "mAP50": 0.9934,
+    "mAP50_95": 0.9741
+  },
+  "test_unseen_ground": {
+    "mAP50": 0.9873,
+    "mAP50_95": 0.9145
+  }
+}

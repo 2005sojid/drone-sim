@@ -641,13 +641,13 @@ class Hud:
             col = T.green if r.success else T.yellow
             self._center_card(
                 surf,
-                f"Landed {r.error_m * 100:.0f} cm from the marker",
-                f"{r.flight_time_s:.1f} s · {r.energy_mah:.0f} mAh · marker lost {r.losses}×",
+                f"Landed {r.error_m * 100:.0f} cm from the target",
+                f"{r.flight_time_s:.1f} s · {r.energy_mah:.0f} mAh · target lost {r.losses}×",
                 col,
                 -120,
             )
         elif f.hint and not fc.armed and f.mode != "off" and not f.show_help:
-            txt = "T  take off      Enter  arm      G  auto-land on the marker      H  help"
+            txt = "T  take off      Enter  arm      G  auto-land on the target      H  help"
             img = ui.render(txt, 12.5, T.text, "ui", 500)
             pr = pygame.Rect(0, 0, img.get_width() + ui.px(32), img.get_height() + ui.px(14))
             pr.midbottom = (w // 2, h - ui.px(M + 146))

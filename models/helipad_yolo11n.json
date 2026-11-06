@@ -1,0 +1,27 @@
+{
+  "model": "yolo11n",
+  "architecture": "YOLO11",
+  "classes": [
+    "helipad"
+  ],
+  "input_hw": [
+    192,
+    256
+  ],
+  "parameters": 2604883,
+  "gflops": 0.7819,
+  "trained_from": "COCO yolo11n.pt",
+  "epochs": 80,
+  "train_imgsz": 256,
+  "train_minutes": 6.1,
+  "train_device": "NVIDIA GeForce RTX 5070 Ti",
+  "data": "drone-sim dataset (simulator frames, train grounds only)",
+  "val": {
+    "mAP50": 0.9942,
+    "mAP50_95": 0.9858
+  },
+  "test_unseen_ground": {
+    "mAP50": 0.9939,
+    "mAP50_95": 0.9636
+  }
+}

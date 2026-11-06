@@ -7,7 +7,7 @@
 A hardware-agnostic quadcopter simulator: motors, propellers, battery and onboard computer
 are parameters, not assumptions. The physics follows from the parts you pick.
 
-[Русская версия](README.ru.md) · [Drone constructor](docs/constructor.md) · [How it works](docs/how-it-works.md) · [Precision landing](docs/precision-landing.md) · [Choosing hardware](docs/hardware.md) · [Performance & laptops](docs/performance.md)
+[Русская версия](README.ru.md) · [Drone constructor](docs/constructor.md) · [How it works](docs/how-it-works.md) · [Precision landing](docs/precision-landing.md) · [Vision: classical vs YOLO](docs/vision.md) · [Choosing hardware](docs/hardware.md) · [Performance & laptops](docs/performance.md)
 
 ![demo flight](docs/media/demo.gif)
 
@@ -47,6 +47,13 @@ a Pixhawk, an F405 board or an ESP32.
   (motion blur, lens distortion, noise, JPEG). Timing comes from the hardware: per-board
   compute benchmarks, frames skipped while busy, the compute power drawn from the battery,
   and Wi-Fi latency and loss for off-board CV. [Details and results](docs/precision-landing.md).
+- **Vision compared: classical CV vs YOLO, on the boards that would run it.** A plain
+  helipad found by Otsu thresholding, by Canny edges, or by YOLO models trained on the
+  simulator's own randomised frames (an 0.8 M-parameter "pico" that fits an ESP32-S3, and
+  YOLO11n). Accuracy on ground never seen in training, time per frame on an ESP32, S3, P4,
+  Pi Zero 2 W, Pi 5 + Hailo or Jetson, memory fit, and the landings that result. Two-board
+  setups (one ESP32 flies, one sees) and your own ONNX models plug in.
+  [Details and results](docs/vision.md).
 - **Fly it** with the keyboard, any gamepad, or a **real RC transmitter over USB**
   (EdgeTX/OpenTX radios appear as joysticks). Learn on the same radio you will fly.
 - **Three views:** chase camera, the drone's own FPV camera (mount, tilt, FOV and
@@ -75,7 +82,7 @@ a Pixhawk, an F405 board or an ESP32.
   [Details and accuracy](docs/constructor.md).
 - **Any rotor layout:** quad, hexa, octo (X or +) or your own motor positions; the mixer
   is checked for controllability.
-- Runs natively on **Windows**, Linux and macOS. 330+ tests.
+- Runs natively on **Windows**, Linux and macOS. 370+ tests.
 
 <table>
 <tr>
@@ -228,6 +235,7 @@ Details, equations and design choices: [docs/how-it-works.md](docs/how-it-works.
 - [x] **2. Precision landing** on an ArUco marker with the downward camera, plus the realism
   under it: wind and gusts, estimator errors, camera degradation, compute and link timing
 - [x] **Drone constructor**: shop-listing characteristics → checks, ranges, test flight, profile
+- [x] **Vision compared**: helipad by classical CV and by YOLO (trained here), timed on ESP32 / S3 / P4 / Pi / Jetson
 - [ ] **3. Object tracking**: YOLO + tracker, keep the target in frame and follow it
   (the YOLO11n benchmarks are already in the profiles)
 - [ ] **4. Real firmware in the loop**: ArduPilot SITL via its JSON physics interface, PX4, Betaflight-style RC control
@@ -257,7 +265,7 @@ Details, equations and design choices: [docs/how-it-works.md](docs/how-it-works.
 ```powershell
 pip install -e ".[dev]"
 git config core.hooksPath .githooks   # once: run the checks before every push
-python scripts/check.py                # lint, format, 330+ tests, a smoke landing (~3 min)
+python scripts/check.py                # lint, format, 370+ tests, a smoke landing (~5 min)
 python scripts/check.py --quick        # lint and format only
 ```
 

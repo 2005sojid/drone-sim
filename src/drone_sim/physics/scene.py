@@ -45,6 +45,100 @@ def scene_assets() -> dict[str, bytes]:
     return {"aruco_landing.png": png.tobytes()}
 
 
+# A plain helipad (white disc, black "H"), no code on it: the target for classical CV and
+# for a learned detector. Look-alikes around it (a plain disc, a white square, parking
+# stripes, a car) make a naive "find the white blob" detector fail, as it would outdoors.
+HELIPAD_XY = (-12.0, 8.0)
+HELIPAD_RADIUS_M = 0.6
+HELIPAD_TOP_M = 0.006  # height of the painted surface
+HELIPAD_COLOR = "0.93 0.93 0.91 1"
+H_COLOR = "0.08 0.08 0.09 1"
+# (kind, x, y, yaw deg) around the helipad, 2-3 m away: inside the 1.5 m GPS hint error
+# plus a camera footprint.
+HELIPAD_DISTRACTORS = (
+    ("disc", -9.8, 8.7, 0.0),
+    ("square", -12.6, 10.7, 15.0),
+    ("stripes", -14.4, 6.9, 0.0),
+    ("car", -10.7, 5.6, 20.0),
+)
+
+
+def helipad_geoms(x: float, y: float, yaw_deg: float, radius: float, name: str = "") -> list[str]:
+    """A helipad: white disc with a black H (0.55 of the diameter tall, 0.38 wide, strokes
+    0.085: it covers ~14 % of the disc)."""
+    tag = f' name="{name}"' if name else ""
+    g = [
+        f'<geom{tag} type="cylinder" pos="{x:.4g} {y:.4g} {HELIPAD_TOP_M / 2:.4g}" '
+        f'size="{radius:.4g} {HELIPAD_TOP_M / 2:.4g}" rgba="{HELIPAD_COLOR}"/>'
+    ]
+    h, w, t = 0.55 * radius, 0.38 * radius, 0.085 * radius  # half height, half width, half stroke
+    yaw = math.radians(yaw_deg)
+    c, sn = math.cos(yaw), math.sin(yaw)
+    for lx, ly, sx, sy in ((-w + t, 0.0, t, h), (w - t, 0.0, t, h), (0.0, 0.0, w - 2 * t, t)):
+        gx, gy = x + c * lx - sn * ly, y + sn * lx + c * ly
+        g.append(
+            f'<geom type="box" pos="{gx:.4g} {gy:.4g} {HELIPAD_TOP_M + 0.0005:.4g}" '
+            f'size="{sx:.4g} {sy:.4g} 0.0005" euler="0 0 {yaw_deg:.4g}" rgba="{H_COLOR}" '
+            'contype="0" conaffinity="0"/>'
+        )
+    return g
+
+
+def distractor_geoms(
+    kind: str, x: float, y: float, yaw_deg: float, scale: float = 1.0
+) -> list[str]:
+    """Things a white-blob detector mistakes for a helipad."""
+    white = HELIPAD_COLOR
+    e = f'euler="0 0 {yaw_deg:.4g}"'
+    if kind == "disc":  # a helipad without its H (a manhole cover painted white, a table)
+        r = HELIPAD_RADIUS_M * scale
+        return [
+            f'<geom type="cylinder" pos="{x:.4g} {y:.4g} 0.003" size="{r:.4g} 0.003" '
+            f'rgba="{white}" contype="0" conaffinity="0"/>'
+        ]
+    if kind == "square":
+        a = 0.55 * scale
+        return [
+            f'<geom type="box" pos="{x:.4g} {y:.4g} 0.003" size="{a:.4g} {a:.4g} 0.003" {e} '
+            f'rgba="{white}" contype="0" conaffinity="0"/>'
+        ]
+    if kind == "stripes":  # parking-bay lines
+        out = []
+        yaw = math.radians(yaw_deg)
+        for k in (-1, 0, 1):
+            dx, dy = -math.sin(yaw) * k * 0.9 * scale, math.cos(yaw) * k * 0.9 * scale
+            out.append(
+                f'<geom type="box" pos="{x + dx:.4g} {y + dy:.4g} 0.002" '
+                f'size="{1.1 * scale:.4g} 0.06 0.002" {e} rgba="{white}" '
+                'contype="0" conaffinity="0"/>'
+            )
+        return out
+    if kind == "ring":  # a circle marking without the H
+        out = []
+        r = HELIPAD_RADIUS_M * scale
+        for i in range(24):
+            a = 2 * math.pi * i / 24
+            out.append(
+                f'<geom type="box" pos="{x + r * math.cos(a):.4g} {y + r * math.sin(a):.4g} 0.002" '
+                f'size="0.09 0.05 0.002" euler="0 0 {math.degrees(a) + 90:.4g}" rgba="{white}" '
+                'contype="0" conaffinity="0"/>'
+            )
+        return out
+    if kind == "car":
+        return [
+            f'<geom type="box" pos="{x:.4g} {y:.4g} 0.45" size="{0.9 * scale:.4g} '
+            f'{0.42 * scale:.4g} 0.3" {e} rgba="0.82 0.83 0.85 1"/>',
+            f'<geom type="box" pos="{x:.4g} {y:.4g} 0.85" size="{0.5 * scale:.4g} '
+            f'{0.38 * scale:.4g} 0.12" {e} rgba="0.2 0.22 0.25 1"/>',
+        ]
+    if kind == "letter":  # an H with no disc: a painted letter on the tarmac
+        return helipad_geoms(x, y, yaw_deg, HELIPAD_RADIUS_M * scale)[1:]
+    raise ValueError(f"unknown distractor {kind!r}")
+
+
+DISTRACTOR_KINDS = ("disc", "square", "stripes", "ring", "car", "letter")
+
+
 def landing_marker_half_extent() -> float:
     """Half the side of the textured square, white margin included (m)."""
     cells = _MARKER_CELLS + 2 * _MARGIN_CELLS
@@ -68,7 +162,13 @@ def _camera_axes(tilt_deg: float) -> str:
     return _f(right + up)
 
 
-def _drone_xml(cfg: DroneConfig, af: Airframe, spawn: tuple[float, float, float]) -> str:
+def _drone_xml(
+    cfg: DroneConfig,
+    af: Airframe,
+    spawn: tuple[float, float, float],
+    sun_dir: tuple[float, float, float] = (0.15, 0.1, -1.0),
+    sun_diffuse: float = 0.55,
+) -> str:
     hx, hy, hz = af.body_half
     arm_r = max(0.0035, af.arm_length * 0.035)
     leg_r = max(0.002, min(hx, hy) * 0.08)
@@ -137,7 +237,9 @@ def _drone_xml(cfg: DroneConfig, af: Airframe, spawn: tuple[float, float, float]
     # Light that follows the drone and casts its shadow straight down: the best height cue.
     parts.append(
         '<light name="drone_sun" mode="trackcom" directional="true" castshadow="true" '
-        'pos="0 0 12" dir="0.15 0.1 -1" diffuse="0.55 0.55 0.52" specular="0.1 0.1 0.1"/>'
+        f'pos="0 0 12" dir="{_f(sun_dir)}" '
+        f'diffuse="{sun_diffuse:.3g} {sun_diffuse:.3g} {sun_diffuse * 0.95:.3g}" '
+        'specular="0.1 0.1 0.1"/>'
     )
 
     inertia = _f(af.inertia)
@@ -180,6 +282,12 @@ def _scenery_xml(seed: int = 7) -> str:
             f'<geom type="box" pos="{px} {py} 0.011" size="0.05 0.2 0.001" '
             'rgba="1 1 1 1" contype="0" conaffinity="0"/>'
         )
+
+    # The helipad and its look-alikes.
+    hx, hy = HELIPAD_XY
+    g += helipad_geoms(hx, hy, 0.0, HELIPAD_RADIUS_M, "helipad")
+    for kind, dx, dy, yaw in HELIPAD_DISTRACTORS:
+        g += distractor_geoms(kind, dx, dy, yaw)
 
     # Distance posts along +x every 5 m: a ruler for speed and distance.
     for i, x in enumerate(range(5, 45, 5)):
@@ -230,8 +338,27 @@ def _scenery_xml(seed: int = 7) -> str:
     return "\n    ".join(g)
 
 
-def build_mjcf(cfg: DroneConfig, timestep: float = 0.002, spawn_xy=(0.0, 0.0)) -> str:
+GRASS_TEXTURE = (
+    'builtin="checker" rgb1="0.42 0.55 0.33" rgb2="0.38 0.50 0.30" mark="edge" '
+    'markrgb="0.55 0.65 0.45"'
+)
+
+
+def build_mjcf(
+    cfg: DroneConfig,
+    timestep: float = 0.002,
+    spawn_xy=(0.0, 0.0),
+    scenery: str | None = None,
+    ground_texture: str = GRASS_TEXTURE,
+    ground_repeat: float = 0.5,
+    sun_dir: tuple[float, float, float] = (0.15, 0.1, -1.0),
+    sun_diffuse: float = 0.55,
+    ambient: float = 0.35,
+) -> str:
+    """The scene. ``scenery``, the ground and the light can be replaced (the CV dataset
+    generator does, to vary what a detector sees); by default it is the training field."""
     af = Airframe.from_config(cfg)
+    scenery = _scenery_xml() if scenery is None else scenery
     spawn = (spawn_xy[0], spawn_xy[1], af.rest_height + 0.011)  # on top of the pad
     extent = max(1.0, af.arm_length * 8)
     return f"""<mujoco model="drone-sim:{cfg.name}">
@@ -243,15 +370,15 @@ def build_mjcf(cfg: DroneConfig, timestep: float = 0.002, spawn_xy=(0.0, 0.0)) -
     <quality shadowsize="8192" offsamples="4"/>
     <map znear="0.005" zfar="400" haze="0.25" shadowclip="{12 / extent:.3g}"/>
     <rgba haze="0.82 0.88 0.95 1"/>
-    <headlight ambient="0.35 0.35 0.38" diffuse="0.35 0.35 0.35" specular="0 0 0"/>
+    <headlight ambient="{ambient:.3g} {ambient:.3g} {ambient * 1.08:.3g}" diffuse="0.35 0.35 0.35"
+               specular="0 0 0"/>
   </visual>
   <asset>
     <texture name="sky" type="skybox" builtin="gradient" rgb1="0.45 0.62 0.86"
              rgb2="0.88 0.93 0.98" width="512" height="3072"/>
-    <texture name="grid" type="2d" builtin="checker" rgb1="0.42 0.55 0.33"
-             rgb2="0.38 0.50 0.30" mark="edge" markrgb="0.55 0.65 0.45" width="512" height="512"/>
-    <material name="ground" texture="grid" texrepeat="0.5 0.5" texuniform="true"
-              reflectance="0.0"/>
+    <texture name="grid" type="2d" {ground_texture} width="512" height="512"/>
+    <material name="ground" texture="grid" texrepeat="{ground_repeat:.3g} {ground_repeat:.3g}"
+              texuniform="true" reflectance="0.0"/>
     <texture name="aruco" type="2d" file="aruco_landing.png"/>
     <material name="aruco" texture="aruco" specular="0.05" shininess="0.1"/>
   </asset>
@@ -260,8 +387,8 @@ def build_mjcf(cfg: DroneConfig, timestep: float = 0.002, spawn_xy=(0.0, 0.0)) -
            dir="-0.3 0.4 -1" diffuse="0.25 0.25 0.25"/>
     <geom name="ground" type="plane" size="150 150 0.1" material="ground"
           friction="1.0 0.01 0.001"/>
-    {_scenery_xml()}
-    {_drone_xml(cfg, af, spawn)}
+    {scenery}
+    {_drone_xml(cfg, af, spawn, sun_dir, sun_diffuse)}
   </worldbody>
 </mujoco>
 """

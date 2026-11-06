@@ -43,6 +43,7 @@ class AppOptions:
     seed: int = 0
     ambient_c: float = 25.0  # air temperature: battery sag, motor / ESC cooling
     mission: str | None = None  # start this autonomous mission right away
+    detector: str = "aruco"  # what the precision-landing mission looks for, and with what
     exit_when_done: bool = False  # close the window once the mission has finished
 
 
@@ -73,7 +74,8 @@ class FlightApp:
         flags = 0 if opts.headless else pygame.RESIZABLE
         self.screen = pygame.display.set_mode(size, flags)
         self._limit_window_size()
-        pygame.display.set_caption(f"drone-sim - {opts.profile}")
+        name = opts.profile if isinstance(opts.profile, str) else opts.profile.name
+        pygame.display.set_caption(f"drone-sim - {name}")
         self.clock = pygame.time.Clock()
 
         self.vehicle = Vehicle(
@@ -254,12 +256,16 @@ class FlightApp:
         self._close_mission()
         seed = self.opts.seed + 100 * self._mission_runs
         try:
-            pipeline = VisionPipeline(v, seed=seed)
+            pipeline = VisionPipeline(v, seed=seed, detector=self.opts.detector)
         except ValueError as exc:
             v.fc.say(str(exc))
             return
-        channel = CommandChannel(v, pipeline.onboard, seed=seed)
-        self.mission = PrecisionLanding(v, pipeline, channel, seed=seed)
+        try:
+            channel = CommandChannel(v, pipeline.onboard, seed=seed)
+            self.mission = PrecisionLanding(v, pipeline, channel, seed=seed)
+        except Exception:
+            pipeline.close()
+            raise
         self._mission_runs += 1
         v.fc.say(f"precision landing: CV {pipeline.where}")
 
@@ -361,13 +367,18 @@ class FlightApp:
         obs = res.observation
         age = (self.vehicle.state.time - res.frame.t_capture) * 1000
         polygon = point = None
-        if obs is not None:
-            corners = np.asarray(obs.detection.corners, dtype=float)
+        det = obs.detection if obs is not None else None
+        if det is not None and hasattr(det, "corners"):
+            corners = np.asarray(det.corners, dtype=float)
             polygon = [tuple(c) for c in corners]
             point = tuple(corners.mean(axis=0))
+        elif det is not None:  # a helipad: its box
+            x0, y0, x1, y1 = det.box
+            polygon = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+            point = (det.cx, det.cy)
         return Inset(
             image=res.frame.image,
-            title="CV input" if obs is not None else "CV input · no marker",
+            title="CV input" if obs is not None else "CV input · no target",
             note=f"{age:.0f} ms old",
             polygon=polygon,
             point=point,

@@ -46,7 +46,7 @@ def test_marker_offset_is_measured_in_world_axes(profile, yaw):
         tx, ty = LANDING_TARGET_XY
         _place(v, (tx + 0.3, ty - 0.2, 2.0), yaw)
         frame = pipe.camera.capture(v.sim.data, v.state, v.estimate)
-        obs = pipe.detector.observe(frame)
+        obs = pipe.seeker.observe(frame)
         assert obs is not None
         # marker minus drone: (-0.3, +0.2), whatever way the drone is facing
         np.testing.assert_allclose(obs.offset_world[:2], [-0.3, 0.2], atol=0.05)
@@ -61,11 +61,11 @@ def test_small_marker_images_give_poor_or_no_pose():
     try:
         tx, ty = LANDING_TARGET_XY
         _place(v, (tx, ty, 12.0))  # the marker is ~9 px wide
-        obs = pipe.detector.observe(pipe.camera.capture(v.sim.data, v.state, v.estimate))
+        obs = pipe.seeker.observe(pipe.camera.capture(v.sim.data, v.state, v.estimate))
         if obs is not None:  # still decodable when perfectly still, but the range is poor
             assert obs.detection.size_px < 12
         _place(v, (tx, ty, 25.0))  # ~4 px: nothing to decode
-        assert pipe.detector.observe(pipe.camera.capture(v.sim.data, v.state, v.estimate)) is None
+        assert pipe.seeker.observe(pipe.camera.capture(v.sim.data, v.state, v.estimate)) is None
     finally:
         pipe.close()
 

@@ -1,4 +1,4 @@
-"""Precision landing on an ArUco marker.
+"""Precision landing on an ArUco marker or a plain helipad.
 
 The same logic PX4 / ArduPilot precision landing uses, written as a companion-computer
 program that only sees what a real one would see:
@@ -34,10 +34,7 @@ import numpy as np
 
 from drone_sim.companion.runtime import CommandChannel, VisionPipeline, VisionResult
 from drone_sim.fc.controller import TIP_OVER, FlightMode, Sticks
-from drone_sim.physics.scene import LANDING_MARKER_SIZE_M, LANDING_TARGET_XY
 from drone_sim.vehicle import Vehicle
-
-MIN_MARKER_PX = 26.0  # below this a 4x4 marker stops decoding reliably under noise/JPEG
 
 
 class Phase(StrEnum):
@@ -59,8 +56,8 @@ DONE = (Phase.LANDED, Phase.OFF_PAD, Phase.CRASHED, Phase.CANCELLED)
 
 @dataclass
 class LandingParams:
-    search_alt: float | None = None  # None: derived from the camera (marker >= MIN_MARKER_PX)
-    hint_xy: tuple[float, float] = LANDING_TARGET_XY
+    search_alt: float | None = None  # None: derived from the camera (target >= its min_px)
+    hint_xy: tuple[float, float] | None = None  # None: the target's true position
     hint_error_m: float = 1.5  # how wrong the pad's surveyed GPS coordinate is
     cruise_speed: float = 3.0
     search_speed: float = 1.5
@@ -83,7 +80,7 @@ class LandingReport:
     profile: str
     phase: Phase
     landed: bool
-    error_m: float | None  # true horizontal distance from the marker centre
+    error_m: float | None  # true horizontal distance from the target centre
     flight_time_s: float
     retries: int
     losses: int
@@ -102,9 +99,9 @@ class LandingReport:
 
     def summary(self) -> str:
         if self.landed:
-            res = f"landed {self.error_m * 100:4.0f} cm from the marker centre"
+            res = f"landed {self.error_m * 100:4.0f} cm from the target centre"
         elif self.phase is Phase.OFF_PAD:
-            res = f"gave up, landed {self.error_m * 100:.0f} cm from the marker"
+            res = f"gave up, landed {self.error_m * 100:.0f} cm from the target"
         else:
             res = self.phase.value.lower()
         return (
@@ -113,7 +110,7 @@ class LandingReport:
             f"lost on link {self.lost_link}, skipped (CPU busy) {self.dropped_busy}, "
             f"latency up to {self.max_latency_s * 1000:.0f} ms | "
             f"CPU load {self.mean_compute_load * 100:.0f} % | "
-            f"marker lost {self.losses}x, re-searches {self.retries}"
+            f"target lost {self.losses}x, re-searches {self.retries}"
         )
 
 
@@ -138,15 +135,19 @@ class PrecisionLanding:
         rng = np.random.default_rng(seed + 31)
         ang = rng.uniform(0, 2 * math.pi)
         err = abs(rng.normal(0, self.p.hint_error_m))
-        self.hint = np.array(self.p.hint_xy) + err * np.array([math.cos(ang), math.sin(ang)])
+        self.target_cfg = pipeline.target
+        hint = self.p.hint_xy if self.p.hint_xy is not None else self.target_cfg.xy
+        self.hint = np.array(hint) + err * np.array([math.cos(ang), math.sin(ang)])
 
         cam = pipeline.cam_cfg
         self.focal_px = (cam.resolution[1] / 2) / math.tan(math.radians(cam.vertical_fov_deg) / 2)
-        self.max_detect_h = LANDING_MARKER_SIZE_M * self.focal_px / MIN_MARKER_PX
+        size = self.target_cfg.size_m
+        self.max_detect_h = size * self.focal_px / self.target_cfg.min_px
         self.search_alt = self.p.search_alt or float(np.clip(0.8 * self.max_detect_h, 2.0, 8.0))
-        # Below this the marker (plus margin) no longer fits the frame: commit to the landing.
+        # Below this the detector no longer finds the target reliably (it fills more of the
+        # frame than the detector copes with): commit to the landing.
         half_vfov = math.radians(cam.vertical_fov_deg) / 2
-        self.final_h = 1.25 * (LANDING_MARKER_SIZE_M / 2) / math.tan(half_vfov) + 0.1
+        self.final_h = (size / 2) / math.tan(half_vfov) / pipeline.seeker.max_fill + 0.1
         footprint = 2 * self.search_alt * math.tan(math.radians(cam.vertical_fov_deg) / 2)
         self.search_spacing = max(0.6 * footprint, 1.0)
 
@@ -309,20 +310,20 @@ class PrecisionLanding:
             return
 
         if ph in (Phase.GOTO, Phase.SEARCH) and seen_recently and self.n_obs >= 2:
-            self._set(Phase.ALIGN, "marker acquired")
+            self._set(Phase.ALIGN, "target acquired")
             ph = self.phase
 
         if ph in (Phase.ALIGN, Phase.LOST):
             if self._align_start is None:
                 self._align_start = self.now
             elif self.now - self._align_start > p.align_timeout_s:
-                self._set(Phase.ABORT, "cannot settle over the marker, landing in place")
+                self._set(Phase.ABORT, "cannot settle over the target, landing in place")
                 return
 
         if ph is Phase.GOTO:
             if self._fly_to(self.hint, p.cruise_speed) < 0.5:
                 self._waypoints = self._spiral()
-                self._set(Phase.SEARCH, "marker not in view at the hint")
+                self._set(Phase.SEARCH, "target not in view at the hint")
         elif ph is Phase.SEARCH:
             if not self._waypoints or self.now - self.phase_t > p.search_timeout_s:
                 self._set(Phase.ABORT, "search failed, landing in place")
@@ -355,12 +356,12 @@ class PrecisionLanding:
             # close and not drifting: from here on nothing can correct the error.
             drift = float(np.hypot(*est.velocity[:2]))
             if h < self.final_h and unseen > 0.5 * p.lost_hold_s and dist < 0.15 and drift < 0.15:
-                self._set(Phase.FINAL, f"marker too close to see at {h:.2f} m, committing")
+                self._set(Phase.FINAL, f"target too close to see at {h:.2f} m, committing")
                 return
             if unseen > p.lost_hold_s:
                 if self.phase is not Phase.LOST:
                     self.losses += 1
-                    self._set(Phase.LOST, f"marker lost at {h:.1f} m, holding")
+                    self._set(Phase.LOST, f"target lost at {h:.1f} m, holding")
                     self.alt_sp = min(est.altitude + 1.5, self.search_alt)
                 if unseen > p.lost_search_s:
                     self.retries += 1
@@ -378,7 +379,7 @@ class PrecisionLanding:
                 self.cmd.send(vxy[0], vxy[1], vz)
                 return
             if self.phase is Phase.LOST and seen_recently:
-                self._set(Phase.ALIGN, "marker re-acquired")
+                self._set(Phase.ALIGN, "target re-acquired")
             if h < self.final_h and dist < self.commit_radius(h) and drift < 0.2:
                 self._set(Phase.FINAL, f"committing at {h:.2f} m, error {dist:.2f} m")
 
@@ -416,7 +417,7 @@ class PrecisionLanding:
         landed = self.phase is Phase.LANDED
         on_ground = self.phase in (Phase.LANDED, Phase.OFF_PAD)
         # Error from where the marker really is (the hint is only the GPS guess of it).
-        miss = s.position[:2] - np.array(LANDING_TARGET_XY)
+        miss = s.position[:2] - np.array(self.target_cfg.xy)
         err = float(np.hypot(*miss)) if on_ground else None
         return LandingReport(
             profile=self.v.cfg.name,
@@ -443,12 +444,13 @@ def run_landing(
     seed: int = 0,
     max_time: float = 150.0,
     on_step=None,
+    detector: str = "aruco",
 ) -> LandingReport:
     """Fly one complete precision landing headless. ``on_step(mission)`` runs every step."""
-    pipeline = VisionPipeline(vehicle, seed=seed)
-    channel = CommandChannel(vehicle, pipeline.onboard, seed=seed)
-    mission = PrecisionLanding(vehicle, pipeline, channel, params, seed=seed)
+    pipeline = VisionPipeline(vehicle, seed=seed, detector=detector)
     try:
+        channel = CommandChannel(vehicle, pipeline.onboard, seed=seed)
+        mission = PrecisionLanding(vehicle, pipeline, channel, params, seed=seed)
         while vehicle.state.time < max_time and mission.phase not in DONE:
             mission.update()
             vehicle.step()
