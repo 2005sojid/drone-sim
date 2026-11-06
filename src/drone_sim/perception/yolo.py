@@ -160,7 +160,7 @@ class YoloDetector:
         idx = cv2.dnn.NMSBoxes(boxes.tolist(), scores[keep].tolist(), self.conf, self.iou)
         dets = []
         for i in np.array(idx).ravel():
-            bx, by, bw, bh = boxes[i]
+            bx, by, bw, bh = (float(v) for v in boxes[i])  # Python floats, not float32
             x0, y0 = (bx - dx) / scale, (by - dy) / scale
             x1, y1 = x0 + bw / scale, y0 + bh / scale
             box = (max(x0, 0.0), max(y0, 0.0), min(x1, iw - 1.0), min(y1, ih - 1.0))

@@ -33,7 +33,16 @@ def test_fonts_ship_with_the_package():
 def test_hud_draws_at_any_size_and_mode(size, mode):
     v = Vehicle("quad5_pi5_hailo", sensors="ideal")
     surf = pygame.Surface(size)
-    inset = Inset(image=np.zeros((240, 320, 3), np.uint8), title="FPV camera", note="12 ms")
+    # A detection overlay given as numpy float32, as detectors produce (pygame rejects them).
+    box = np.array([(40, 30), (120, 30), (120, 100), (40, 100)], np.float32)
+    inset = Inset(
+        image=np.zeros((240, 320, 3), np.uint8),
+        title="CV input",
+        note="12 ms",
+        polygon=list(box),
+        point=tuple(box.mean(axis=0)),
+        crosshair=True,
+    )
     Hud().draw(surf, HudFrame(v, Sticks(), mode=mode, inset=inset, show_help=True, rtf=0.5))
 
 
@@ -111,3 +120,26 @@ def test_presets_get_cheaper_down_the_list():
     assert lo.samples <= mid.samples <= hi.samples
     assert lo.shadow <= mid.shadow <= hi.shadow
     assert lo.render_scale <= mid.render_scale <= hi.render_scale
+
+
+def test_attitude_indicator_shows_pitch_and_bank_the_right_way():
+    """Read the ball's pixels: sky is blue, ground brown. FLU, +pitch = nose down,
+    +roll = right side down (the horizon then rises on the right, as seen from inside)."""
+    hud = Hud()
+    hud.ui.set_size(1280, 720)
+    r = 42
+
+    def looks_at(roll_deg, pitch_deg, dx, dy):
+        surf = pygame.Surface((200, 200))
+        euler = np.radians([roll_deg, pitch_deg, 0.0])
+        hud._attitude(surf, (100, 100), r, euler)
+        red, _, blue, _ = surf.get_at((round(100 + dx * r), round(100 + dy * r)))
+        return "sky" if blue > red else "ground"
+
+    # Points right of the pitch ladder and the wings, in ball radii (screen y down).
+    assert looks_at(0, 0, 0.4, -0.3) == "sky"
+    assert looks_at(0, 0, 0.4, 0.3) == "ground"
+    assert looks_at(0, 20, 0.4, -0.3) == "ground"  # nose down: the horizon moves up
+    assert looks_at(0, -20, 0.4, 0.3) == "sky"  # nose up: it moves down
+    assert looks_at(30, 0, 0.5, -0.15) == "ground"  # right bank: higher on the right
+    assert looks_at(-30, 0, 0.5, -0.15) == "sky"

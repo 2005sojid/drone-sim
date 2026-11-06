@@ -396,6 +396,8 @@ def test_yolo_boxes_map_back_through_the_letterbox():
     (d,) = y.detect(np.zeros((320, 320, 3), np.uint8))
     assert (d.cx, d.cy, d.radius_px) == pytest.approx((100, 160, 25))
     assert d.whole
+    # Plain floats: pygame rejects float32 points, and the HUD draws this box.
+    assert all(type(v) is float for v in (d.cx, d.cy, d.radius_px, *d.box))
     # Below the confidence threshold: nothing.
     y.net = _FakeNet(128, 96, 40, 40, 0.3)
     assert y.detect(np.zeros((480, 640, 3), np.uint8)) == []

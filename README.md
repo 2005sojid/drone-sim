@@ -58,12 +58,14 @@ a Pixhawk, an F405 board or an ESP32.
   (EdgeTX/OpenTX radios appear as joysticks). Learn on the same radio you will fly.
 - **Three views:** chase camera, the drone's own FPV camera (mount, tilt, FOV and
   resolution from the profile), and a line-of-sight pilot view from the ground.
-- **HUD** in cards around the edges, with the 3D view free in the middle. It shows
-  altitude, climb rate, speed and heading, an attitude indicator, wind relative to the nose,
-  battery (voltage, current, power, time left), sticks and per-motor throttle. During a
-  mission it adds the CV pipeline: compute load, latency, the camera frame as the CV code
-  sees it. Fonts are anti-aliased (Inter, JetBrains Mono) and scale with the window.
-  `Tab`: full, minimal, off.
+- **HUD** in the style of a glass cockpit: quiet dark cards around the edges, the 3D view
+  free in the middle. It shows altitude, climb rate, speed, an attitude indicator with a
+  bank scale and a heading tape, wind relative to the nose, battery (voltage, current,
+  power, time left), sticks and per-motor throttle. During a mission it adds the CV
+  pipeline: compute load, latency, the camera frame as the CV code sees it. Colours follow
+  the avionics code: cyan = selected, green = normal, amber = caution, red = warning,
+  magenta = the target. Fonts are anti-aliased (Inter, JetBrains Mono) and scale with the
+  window. `Tab`: full, minimal, off.
 - **Runs on a laptop.** Graphics presets `--quality auto|low|medium|high` pick themselves
   from the GPU and step down if the frame rate drops. A slow PC never changes the results,
   it only runs slower than real time (shown in the HUD).
