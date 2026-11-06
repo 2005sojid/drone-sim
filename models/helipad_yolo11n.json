@@ -13,15 +13,15 @@
   "trained_from": "COCO yolo11n.pt",
   "epochs": 80,
   "train_imgsz": 256,
-  "train_minutes": 6.1,
+  "train_minutes": 5.9,
   "train_device": "NVIDIA GeForce RTX 5070 Ti",
   "data": "drone-sim dataset (simulator frames, train grounds only)",
   "val": {
-    "mAP50": 0.9942,
-    "mAP50_95": 0.9858
+    "mAP50": 0.9949,
+    "mAP50_95": 0.9896
   },
   "test_unseen_ground": {
-    "mAP50": 0.9939,
-    "mAP50_95": 0.9636
+    "mAP50": 0.9937,
+    "mAP50_95": 0.9757
   }
 }

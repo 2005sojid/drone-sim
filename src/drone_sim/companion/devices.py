@@ -247,7 +247,8 @@ CV_ON = ("profile", "ground", *DEVICES)
 
 def with_cv_on(cfg, where: str):
     """The profile with its vision moved: "profile" (as it is), "ground" (the PC over the
-    link, no onboard computer) or a catalogue board added as the vision computer (the
+    link, no onboard computer) or a catalogue board as the vision computer, in place of the
+    profile's own if it has one (on a drone without one: added; the
     two-board setup: the flight controller stays as it is, the camera moves to the vision
     board, which sends the result to the FC over UART)."""
     import dataclasses

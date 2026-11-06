@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 from drone_sim.companion import devices as dv
-from drone_sim.config import ConfigError, load_profile
+from drone_sim.config import ComputeConfig, ConfigError, load_profile
 from drone_sim.perception.classic import EdgeDetector, PadDetection, ThresholdDetector
 from drone_sim.perception.dataset import Box, Pad, SceneRenderer, SceneSpec, project_pad
 from drone_sim.perception.evaluate import score_frame
@@ -81,6 +81,28 @@ def test_label_matches_the_rendered_pad(mini, k1):
     np.testing.assert_allclose([x, y, x + w - 1, y + h - 1], [b.x0, b.y0, b.x1, b.y1], atol=2.0)
     # And the labelled centre is the disc's middle: the H's crossing is dark there.
     assert gray[round(b.cy), round(b.cx)] < np.median(gray[lab == big]) - 60
+
+
+def test_label_box_is_around_the_visible_part():
+    """A pad seen only at the frame's corner: the box spans the visible piece of the disc,
+    not the whole pad's box clipped to the frame (which would be twice as wide here)."""
+    k = np.array([[300.0, 0, 160], [0, 300.0, 120], [0, 0, 1]])
+    r_wc = np.diag([1.0, -1.0, -1.0])  # straight down, image x = east, image y = south
+    from drone_sim.physics.scene import HELIPAD_TOP_M
+
+    depth = 3.0 - HELIPAD_TOP_M
+    r_px = 300 * 0.6 / depth
+    # Put the pad centre at pixel (-0.6 r, -0.6 r): only a corner of it is in the frame.
+    ex, ey = (-0.6 * r_px - 160) * depth / 300, (-0.6 * r_px - 120) * depth / 300
+    box = project_pad(PAD, r_wc, np.array([-ex, ey, 3.0]), k, np.zeros(5), (320, 240))
+    assert (box.cx, box.cy) == pytest.approx((-0.6 * r_px, -0.6 * r_px), abs=1e-6)
+    # The disc crosses the frame's top edge at x = cx + sqrt(r^2 - cy^2) = 0.2 r.
+    assert (box.x0, box.y0) == (0.0, 0.0)
+    assert box.x1 == pytest.approx(0.2 * r_px, rel=0.02)
+    assert box.y1 == pytest.approx(0.2 * r_px, rel=0.02)
+    # Visible: the share of the disc's area in the frame (a small corner piece).
+    corner = (math.pi / 4 - 0.6 * 0.8 - math.asin(0.6) + 0.36) / math.pi  # exact share
+    assert box.visible == pytest.approx(corner, rel=0.2)  # 48 rim points, a tiny piece
 
 
 def test_a_pad_seen_close_through_a_strong_lens_keeps_its_label():
@@ -312,8 +334,21 @@ def test_broken_own_model_is_a_config_error(tmp_path):
         "[1, 2]": "JSON object",
         '{"model": "x", "input_hw": [192, 256]}': "parameters, gflops",
         GOOD_META.replace("[192, 256]", '"192x256"'): "input_hw must be",
-        GOOD_META.replace("0.3", '"0.3 G"'): "numbers",
+        GOOD_META.replace("[192, 256]", "[192.5, 256]"): "input_hw must be",
+        GOOD_META.replace("0.3", '"0.3 G"'): "gflops must be a number",
+        GOOD_META.replace("0.3", "NaN"): "gflops must be a number",  # Python's json reads it
+        GOOD_META.replace("800000", "null"): "must be numbers",
+        GOOD_META.replace('"x"', "null"): "model must be a name",
         GOOD_META.replace("0.3}", '0.3, "max_fill": 0}'): "max_fill",
+        # Above 1 the pad is cut at the top and the bottom: no centre (pad_centre).
+        GOOD_META.replace("0.3}", '0.3, "max_fill": 1.5}'): "max_fill 1.5: expected 0.2-1",
+        GOOD_META.replace("0.3}", '0.3, "max_fill": true}'): "max_fill must be a number",
+        GOOD_META.replace("0.3}", '0.3, "width_multiple": 0}'): "width_multiple",
+        GOOD_META.replace("0.3}", '0.3, "data": 5}'): "data must be a text",
+        GOOD_META.replace("0.3}", '0.3, "family": "resnet"}'): "family",
+        GOOD_META.replace("0.3}", '0.3, "classes": null}'): "classes must be",
+        GOOD_META.replace("0.3}", '0.3, "classes": "helipad"}'): "classes must be",
+        GOOD_META.replace("0.3}", '0.3, "data": null}'): "OpenCV cannot run it",  # = absent
         GOOD_META: "OpenCV cannot run it",  # the .onnx is garbage
     }
     for text, msg in cases.items():
@@ -361,9 +396,20 @@ def test_compute_section_errors(tmp_path):
     with pytest.raises(ConfigError, match=r"remove compute.benchmarks"):
         load_profile(with_compute(device="esp32s3"))
     assert load_profile(with_compute(device="esp32s3", benchmarks={})).compute.device == "esp32s3"
-    cfg = load_profile(with_compute(benchmarks={"yolo11n_640_ms": 30.0}))
+    # Without a catalogue board, aruco_vga_ms prices all classical CV: needed at load.
     with pytest.raises(ConfigError, match="aruco_vga_ms"):
-        dv.device_from_compute(cfg.compute, True)
+        load_profile(with_compute(benchmarks={"yolo11n_640_ms": 30.0}))
+    bad = {0: "> 0 ms", -5: "> 0 ms", "fast": "number of ms", True: "number of ms"}
+    for value, msg in bad.items():
+        with pytest.raises(ConfigError, match=msg):
+            load_profile(with_compute(benchmarks={"aruco_vga_ms": 2.0, "yolo11n_640_ms": value}))
+    nan = with_compute(benchmarks={"aruco_vga_ms": float("nan")})
+    assert ".nan" in Path(nan).read_text()
+    with pytest.raises(ConfigError, match="number of ms"):
+        load_profile(nan)
+    # A compute section built in code is checked when it is used.
+    with pytest.raises(ConfigError, match="aruco_vga_ms"):
+        dv.device_from_compute(ComputeConfig("x", 10.0, 1.0, benchmarks={}), True)
 
 
 class _FakeNet:
@@ -438,8 +484,11 @@ def test_cut_off_pad_centre_from_its_uncut_side():
     # whatever the vertical offset - unknown, not "centred".
     assert pad_centre((40, 0, 300, h - 1), w, h, radius_hint=150) is None
     assert pad_centre((0, 20, w - 1, 200), w, h) is None
-    # Whole pad: the box.
+    # Whole pad: the box. Seen tilted, it is shorter along one axis: the radius (and so
+    # the range) comes from the longer side.
     assert pad_centre((100, 50, 200, 150), w, h) == pytest.approx((150, 100, 50))
+    assert pad_centre((100, 50, 260, 150), w, h) == pytest.approx((180, 100, 80))
+    assert pad_centre((100, 20, 200, 180), w, h) == pytest.approx((150, 100, 80))
 
 
 class _FixedPad:
@@ -447,8 +496,10 @@ class _FixedPad:
 
     def __init__(self, det):
         self.det = det
+        self.hint = "not given"
 
-    def best(self, image):
+    def best(self, image, **kw):
+        self.hint = kw.get("radius_hint", "not given")
         return self.det
 
 
@@ -463,6 +514,17 @@ def test_seeker_ignores_a_pad_closer_than_its_detector_works():
     # At 0.5 m it would be 3 frame heights: whatever is reported is not the pad's centre.
     assert seeker.observe(_frame(k, np.eye(3), 0.5, down)) is None
     assert Seeker("aruco", ARUCO, 0.03).max_fill == 0.8
+
+
+def test_detection_of_a_cut_off_pad_is_not_a_false_alarm():
+    """The pad is mostly out of the frame (not one a detector must find). A detector that
+    works out its centre from the uncut side may put it outside the frame too; within the
+    pad's radius of the true centre it found the pad, not something else."""
+    pad = Box(0, 0, 40, 60, -30, 30, 0.3, 3.0, 50)
+    near = PadDetection(-30, 65, 50, (0, 0, 40, 60), 0.9, False)  # 0.7 r off, out of the box
+    assert score_frame([near], [pad]).false_alarms == 0
+    far = PadDetection(200, 150, 20, (180, 130, 220, 170), 0.9, True)
+    assert score_frame([far], [pad]).false_alarms == 1
 
 
 def test_cv_bench_runs_and_reports():
@@ -490,23 +552,44 @@ def test_cli_checks_the_detector_before_flying():
         cli._check_detector(mini, "yolo-missing/model.onnx")
 
 
-def test_seeker_drops_a_pad_the_frame_cuts_on_both_sides():
+def test_yolo_keeps_only_boxes_that_tell_the_centre():
     """YOLO's box of a pad taller than the frame is the frame's top and bottom edge: no
-    vertical position in it. The seeker reports nothing rather than "centred"."""
+    vertical position in it. Such a box is dropped rather than read as "centred"; cut on
+    one side, the centre comes from the uncut side; cut on both axes, from the hint."""
+    from drone_sim.perception.yolo import YoloDetector
+
+    y = YoloDetector.__new__(YoloDetector)
+    y.in_h, y.in_w, y.conf, y.iou = 240, 320, 0.4, 0.5  # = the image: no letterbox
+
+    def found(x0, y0, x1, y1, hint=None):
+        y.net = _FakeNet((x0 + x1) / 2, (y0 + y1) / 2, x1 - x0, y1 - y0, 0.9)
+        return y.detect(np.zeros((240, 320, 3), np.uint8), radius_hint=hint)
+
+    assert found(40, 0, 300, 239) == []  # taller than the frame
+    (d,) = found(0, 40, 120, 200)  # cut on the left only
+    assert (d.cx, d.cy, d.radius_px) == pytest.approx((120 - 80, 120, 80))
+    assert not d.whole
+    assert found(0, 0, 40, 30) == []  # cut on two axes, no height to tell the size
+    (d,) = found(0, 0, 40, 30, hint=50)
+    assert (d.cx, d.cy) == pytest.approx((-10, -20))
+
+
+def test_seeker_gives_yolo_the_size_expected_from_the_height():
     from drone_sim.perception.yolo import MODELS_DIR
 
     if not (MODELS_DIR / "helipad_pico.onnx").exists():
         pytest.skip("no trained model")
     k = np.array([[300.0, 0, 160], [0, 300.0, 120], [0, 0, 1]])
     down = np.diag([1.0, -1.0, -1.0])
-    seeker = Seeker("yolo-pico", HELIPAD, 0.03)
     frame = _frame(k, np.eye(3), 2.0, down)
-    seeker.pad = _FixedPad(PadDetection(170, 120, 130, (40, 0, 300, 239), 1.0, False))
-    assert seeker.observe(frame) is None
-    # Cut on one side only: the centre comes from the uncut side, one radius in.
-    seeker.pad = _FixedPad(PadDetection(20, 120, 100, (0, 40, 120, 200), 1.0, False))
-    obs = seeker.observe(frame)
-    assert obs is not None and obs.detection.cx == pytest.approx(120 - 80)
+    seeker = Seeker("yolo-pico", HELIPAD, 0.03)
+    seeker.pad = _FixedPad(PadDetection(160, 120, 60, (100, 60, 220, 180), 1.0, True))
+    assert seeker.observe(frame) is not None
+    assert seeker.pad.hint == pytest.approx(seeker._expected_radius_px(frame))
+    classic = Seeker("classic-edges", HELIPAD, 0.03)
+    classic.pad = _FixedPad(PadDetection(160, 120, 60, (100, 60, 220, 180), 1.0, True))
+    classic.observe(frame)
+    assert classic.pad.hint == "not given"  # its detect has no such parameter
 
 
 def test_yolo_cost_counts_the_resize_once():

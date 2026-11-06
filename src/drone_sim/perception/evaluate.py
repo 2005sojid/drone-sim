@@ -74,20 +74,26 @@ def score_frame(dets, boxes) -> Score:
                 s.centre_err_rel.append(best_d / b.radius_px)
     # An unmatched detection on a pad that is only partly in view (not required) found the
     # right thing, just placed it poorly: not a false alarm (the same for every detector).
+    # "On it": inside its visible part, or a centre within its radius (a cut-off pad's
+    # centre, worked out from the box, may lie outside the frame like the true one).
     partial = [b for b in boxes if not (b.visible >= MIN_VISIBLE and b.radius_px >= MIN_RADIUS_PX)]
     for i, d in enumerate(dets):
-        if i not in used and any(b.x0 <= d.cx <= b.x1 and b.y0 <= d.cy <= b.y1 for b in partial):
+        if i not in used and any(
+            (b.x0 <= d.cx <= b.x1 and b.y0 <= d.cy <= b.y1)
+            or math.hypot(d.cx - b.cx, d.cy - b.cy) <= b.radius_px
+            for b in partial
+        ):
             used.add(i)
     s.false_alarms = len(dets) - len(used)
     return s
 
 
 def evaluate(detect, samples, bucket=lambda s: "all"):
-    """detect(image) -> list of detections. Returns {bucket: Score} plus "all"."""
+    """detect(sample) -> list of detections. Returns {bucket: Score} plus "all"."""
     out: dict[str, Score] = defaultdict(Score)
     for smp in samples:
         t = time.perf_counter()
-        dets = detect(smp.image)
+        dets = detect(smp)
         ms = (time.perf_counter() - t) * 1000
         sc = score_frame(dets, smp.boxes)
         sc.ms.append(ms)

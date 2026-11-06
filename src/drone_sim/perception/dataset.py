@@ -81,7 +81,7 @@ class Box:
     y1: float
     cx: float  # the pad centre's projection (may be outside the image)
     cy: float
-    visible: float  # fraction of the unclipped box inside the image
+    visible: float  # share of the pad's (projected) area inside the image
     distance_m: float  # camera to pad centre
     radius_px: float  # largest rim-to-centre distance in the image (~ the semi-major axis,
     # 1-2 % more when tilted); scoring uses it as the pad's size, not for distances
@@ -205,12 +205,18 @@ def project_pad(pad: Pad, r_wc: np.ndarray, c_w: np.ndarray, k_mat, dist, size) 
             xn[beyond] *= np.sqrt(0.999 * r2_max / r2[beyond])[:, None]
             r2 = np.sum(xn * xn, axis=1)
     uv = xn * (1 + k1 * r2)[:, None] * k_mat[0, 0] + k_mat[:2, 2]
-    x0, y0 = uv[:-1].min(axis=0)
-    x1, y1 = uv[:-1].max(axis=0)
-    full = (x1 - x0) * (y1 - y0)
-    cx0, cy0, cx1, cy1 = max(x0, 0.0), max(y0, 0.0), min(x1, w - 1.0), min(y1, h - 1.0)
-    if cx1 <= cx0 or cy1 <= cy0 or full <= 0:
+    # The box is around the part of the pad inside the frame: clip the rim polygon, then
+    # take its extent (clipping the whole pad's box would be too wide for a pad seen only
+    # at a corner of the frame).
+    seen = _clip_to_frame(uv[:-1], w - 1.0, h - 1.0)
+    full = _area(uv[:-1])
+    if len(seen) < 3 or full <= 0:
         return None
+    cx0, cy0 = seen.min(axis=0)
+    cx1, cy1 = seen.max(axis=0)
+    if cx1 <= cx0 or cy1 <= cy0:
+        return None
+    share = min(1.0, _area(seen) / full)
     return Box(
         float(cx0),
         float(cy0),
@@ -218,12 +224,44 @@ def project_pad(pad: Pad, r_wc: np.ndarray, c_w: np.ndarray, k_mat, dist, size) 
         float(cy1),
         float(uv[-1, 0]),
         float(uv[-1, 1]),
-        float((cx1 - cx0) * (cy1 - cy0) / full)
-        if not partial
-        else float(min(0.5, (cx1 - cx0) * (cy1 - cy0) / full)),
+        float(share) if not partial else float(min(0.5, share)),
         float(np.linalg.norm(pts_c[-1])),
         float(np.max(np.linalg.norm(uv[:-1] - uv[-1], axis=1))),
     )
+
+
+def _area(poly: np.ndarray) -> float:
+    """Shoelace area of a polygon (rows: x, y)."""
+    x, y = poly[:, 0], poly[:, 1]
+    return float(abs(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1))) / 2)
+
+
+def _clip_to_frame(poly: np.ndarray, x_max: float, y_max: float) -> np.ndarray:
+    """Sutherland-Hodgman: the part of a convex polygon inside [0, x_max] x [0, y_max]."""
+    pts = [np.asarray(p, float) for p in poly]
+    for axis, bound, keep_below in (
+        (0, 0.0, False),
+        (0, x_max, True),
+        (1, 0.0, False),
+        (1, y_max, True),
+    ):
+
+        def inside(p, axis=axis, bound=bound, keep_below=keep_below):
+            return p[axis] <= bound if keep_below else p[axis] >= bound
+
+        out = []
+        for i, q in enumerate(pts):
+            p = pts[i - 1]
+            if inside(q):
+                if not inside(p):
+                    out.append(p + (q - p) * (bound - p[axis]) / (q[axis] - p[axis]))
+                out.append(q)
+            elif inside(p):
+                out.append(p + (q - p) * (bound - p[axis]) / (q[axis] - p[axis]))
+        pts = out
+        if not pts:
+            break
+    return np.array(pts).reshape(-1, 2)
 
 
 def _rpy_quat(roll: float, pitch: float, yaw: float) -> np.ndarray:

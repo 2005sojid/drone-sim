@@ -22,10 +22,11 @@ drone-sim cv-bench                                               # all detectors
 ```
 
 `--cv-on` moves the vision: `profile` (as the profile has it), `ground` (the PC over the
-link), or a board added to the drone: `esp32`, `esp32s3`, `esp32p4`, `pizero2w`. The added
-board takes the camera and sends its result to the flight controller over UART: the
-two-board setup, one chip for control and one for vision. Its mass and power go on the
-drone.
+link), or a vision board: `esp32`, `esp32s3`, `esp32p4`, `pizero2w`. The board takes the
+camera and sends its result to the flight controller over UART: the two-board setup, one
+chip for control and one for vision. Its mass and power go on the drone. It replaces the
+profile's own computer if there is one (the Pi 5 of the 5", the Jetson of the 450); the
+micro has none, so there it is added.
 
 ## Results
 
@@ -33,29 +34,35 @@ drone.
 
 | Detector | Found, seen ground | Found, unseen ground | 0-1.5 m | 1.5-4 m | 4-9 m | Sand | Tiles | False alarms | Centre error |
 |---|---|---|---|---|---|---|---|---|---|
-| `classic-threshold` | 77 % | 35 % | 44 % | 80 % | 89 % | 23 % | 43 % | 0.2 % of frames | 2 % of r |
-| `classic-edges` | 79 % | 30 % | 46 % | 80 % | 93 % | 34 % | 27 % | 0.4 % of frames | 2 % of r |
-| `yolo-pico` | 100 % | 98 % | 100 % | 100 % | 100 % | 100 % | 96 % | 5.9 % | 3 % |
-| `yolo-yolo11n` | 100 % | 100 % | 100 % | 100 % | 100 % | 100 % | 100 % | 2.5 % | 3 % |
+| `classic-threshold` | 73 % | 33 % | 40 % | 75 % | 87 % | 22 % | 40 % | 0.2 % of frames | 2 % of r |
+| `classic-edges` | 78 % | 29 % | 42 % | 80 % | 93 % | 33 % | 26 % | 0.4 % of frames | 2 % of r |
+| `yolo-pico` | 94 % | 92 % | 69 % | 100 % | 100 % | 92 % | 92 % | 3.0 % | 3 % |
+| `yolo-yolo11n` | 94 % | 93 % | 69 % | 100 % | 100 % | 92 % | 93 % | 2.8 % | 3 % |
 
 600 test frames on the training grounds and 600 on the unseen ones; the height columns are
 for the training grounds.
 
 "Found" counts pads at least 60 % in view and at least 6 px in radius; "false alarms" are
-detections on no pad at all (a detection on a pad that is only partly in view is neither
-credited nor counted against). The centre error is the median distance from the true
+detections that match no pad, and a second box on a pad already found (a detection on a
+pad that is only partly in view is neither credited nor counted against). The YOLO
+models are scored the way they fly: a cut-off pad's size comes from the height, and a box
+that cannot tell where the centre is (the frame cuts the pad on both sides) is dropped. The centre error is the median distance from the true
 centre in pad radii. The grounds "sand" and "tiles" never appear in training or tuning.
 `drone-sim cv-bench` prints this table. The test frames (seeds 7000/7001) were rendered
 after every detector was frozen.
 
 What it shows:
 
-- The learned detectors find the pad in practically every frame, at any height, also on
-  ground they have never seen. On a random patch of simulated ground with look-alikes
-  (white discs, rings, squares, letters, cars) that is a large gap.
-- Their false alarms are all objects cut by the frame edge (a white disc whose H, if it
-  has one, is outside the frame), never a look-alike wholly in view. The classical
-  detectors, which need the round rim and the H, almost never raise one.
+- The learned detectors find the pad in every frame from 1.5 m up, also on ground they
+  have never seen. On a random patch of simulated ground with look-alikes (white discs,
+  rings, squares, letters, cars) that is a large gap. Below 1.5 m the pad is often taller
+  or wider than the frame (13 of their 17 misses there): no box can tell its centre then,
+  so it does not count as found, by any detector.
+- Their false alarms are mostly objects cut by the frame edge (22 of 36 for pico, 20 of
+  33 for yolo11n: a white disc whose H, if it has one, is outside the frame), then a
+  second box on a pad already found (12, 9). A look-alike wholly in view fooled them a
+  few times (2, 4), all but once on the unseen tiles. The classical detectors, which need
+  the round rim and the H, almost never raise one.
 - The classical detectors are good from 1.5 m up on the grounds they were tuned on, and
   weak in two places: close up (the pad no longer fits the frame, so the round rim the
   method relies on is cut) and on light ground (white pad on pale sand: ~10 grey levels
@@ -65,7 +72,7 @@ What it shows:
 
 ### Landing on it
 
-The micro (`esp32_mini`, 52° downward camera at 320x240), calm air. Each cell: landed
+The micro (`esp32_mini`, downward camera 66° wide, 52° high, at 320x240), calm air. Each cell: landed
 within 25 cm out of 10, and the median miss.
 
 | Detector | Ground PC over Wi-Fi | + ESP32-S3 | + ESP32-P4 | + ESP32 (classic) |
@@ -73,8 +80,8 @@ within 25 cm out of 10, and the median miss.
 | `aruco` (the marker) | 10/10, 4 cm | 10/10, 5 cm | 10/10, 4 cm | 10/10, 5 cm |
 | `classic-threshold` | 10/10, 9 cm | 10/10, 11 cm | 10/10, 9 cm | 10/10, 13 cm |
 | `classic-edges` | 10/10, 16 cm | 10/10, 13 cm | 8/10, 12 cm | 9/10, 13 cm |
-| `yolo-pico` | 9/10, 12 cm | 10/10, 14 cm | 10/10, 10 cm | 9/10, 15 cm (0.7 fps, 42 s) |
-| `yolo-yolo11n` | 9/10, 11 cm | 10/10, 16 cm | 10/10, 12 cm | does not fit (3.3 of 3 MB) |
+| `yolo-pico` | 9/10, 12 cm | 10/10, 15 cm | 10/10, 11 cm | 7/10, 21 cm (0.7 fps, 43 s) |
+| `yolo-yolo11n` | 8/10, 11 cm | 10/10, 12 cm | 10/10, 11 cm | does not fit (3.3 of 3 MB) |
 
 The bigger drones with their own computers, and wind:
 
@@ -83,42 +90,47 @@ The bigger drones with their own computers, and wind:
 | `quad5_pi5_hailo`, `aruco` | 10/10, 10 cm | 6/10, 22 cm |
 | `quad5_pi5_hailo`, `classic-threshold` | 10/10, 11 cm | |
 | `quad5_pi5_hailo`, `classic-edges` | 9/10, 16 cm | |
-| `quad5_pi5_hailo`, `yolo-pico` | 7/10, 15 cm | 2/10, 38 cm |
+| `quad5_pi5_hailo`, `yolo-pico` | 10/10, 14 cm | 2/10, 30 cm |
 | `quad5_pi5_hailo`, `yolo-yolo11n` | 10/10, 14 cm | |
 | `quad450_jetson`, `aruco` | 9/10, 8 cm | |
 | `quad450_jetson`, `classic-threshold` | 9/10, 11 cm | |
 | `quad450_jetson`, `classic-edges` | 8/10, 10 cm | |
-| `quad450_jetson`, `yolo-pico` | 9/10, 9 cm | |
-| `quad450_jetson`, `yolo-yolo11n` | 10/10, 13 cm | |
+| `quad450_jetson`, `yolo-pico` | 10/10, 13 cm | |
+| `quad450_jetson`, `yolo-yolo11n` | 10/10, 11 cm | |
 | `esp32_mini` (PC), `aruco` | | 7/10, 17 cm |
 | `esp32_mini` (PC), `classic-edges` | | 4/10, 29 cm |
-| `esp32_mini` (PC), `yolo-pico` | | 5/10, 25 cm |
+| `esp32_mini` (PC), `yolo-pico` | | 5/10, 26 cm |
 
 Ten landings per cell (seeds 10-19: GPS error of the pad's position, sensor errors, link
 losses). Reproduce one with e.g. `drone-sim land esp32_mini --headless --runs 10 --seed 10
 --detector yolo-pico --cv-on esp32s3`. With 10 landings, one landing more or less is noise.
+A repeat agrees to about 1 cm, not exactly: the GPU's anti-aliasing can differ by one grey
+level in a few pixels between runs, and a fix moves with it.
 
 What it shows:
 
 - **The detector is not the bottleneck: the target's size is.** Classical and learned
-  detectors land equally well, although one finds the pad in ~80 % of the frames and the
-  other in ~100 %. A landing needs a fix a few times a second, not every frame.
-- **On the micro, ArUco lands 2-3 times more precisely** (4-5 cm against 9-16 cm). On
-  the GPS quads both land ~10 cm off: their GPS velocity error dominates either way. Not
+  detectors land equally well, although one finds the pad in ~75 % of the frames and the
+  other in ~94 %. A landing needs a fix a few times a second, not every frame.
+- **On the micro, ArUco lands 2-3 times more precisely** (4-5 cm against 9-16 cm, and
+  21 cm for YOLO on the classic ESP32). On the GPS quads both land 8-16 cm off: their GPS
+  velocity error dominates either way. Not
   because ArUco is a better detector: the 50 cm marker stays whole in the frame down to ~0.75 m, the 1.2 m
-  pad only down to 1.3-1.5 m (on the 52° cameras). Below that the drone descends blind on
+  pad only down to 1.3-1.5 m (with the 52° vertical view of the micro's and the 5"'s cameras). Below that the drone descends blind on
   its own position estimate, which drifts by a few cm/s. With ideal sensors in calm air
   (the micro, 10 landings each with `aruco`, `classic-edges`, `yolo-pico`) every one lands
   within 2 cm, which shows it is the estimate, not the vision.
 - **Wind widens the gap.** Even with ideal sensors in 5 m/s wind (the 5", 10 landings each)
-  the pad landings miss by 22 cm (`yolo-pico`) and 28 cm (`classic-threshold`) median,
+  the pad landings miss by 25 cm (`yolo-pico`) and 28 cm (`classic-threshold`) median,
   against 8 cm for the marker: the longer blind stretch is where the
   wind pushes the drone. The fix belongs to the target, not the detector: a small marker
   in the pad's centre (what real precision-landing pads do), or a detector for the H,
   which stays in view lower.
 - **YOLO-pico on an ESP32-S3 works.** 4-5 frames per second is enough for a slow descent.
   On the classic ESP32 (no vector instructions, no ESP-DL) it is ~0.7 frames per second:
-  it still lands, slowly (42 s instead of 26 s), losing the pad again and again.
+  it still lands, slowly (43 s instead of 26 s), losing the pad again and again. With ~15
+  fixes per landing it is erratic: one fix more or less moves a landing by tens of cm
+  (7/10 within 25 cm, median 21 cm).
 - **Every added board costs flight time.** The micro weighs 34 g and hovers ~5.7 min;
   with an added ESP32-S3 it is 39 g, thrust-to-weight 1.8 (below the usual 2), ~4.7 min;
   with a P4 board 44 g, 1.6, ~3.9 min. Sending the video to a PC is free in mass.
@@ -159,7 +171,7 @@ board is busy, new frames are skipped (the "skipped (CPU busy)" count).
   of the accelerator is modelled as 1.5 ms [E]).
 - **Memory**: int8 weights + the largest activations (ESP-DL reports ~6 MB for yolo11n at
   640x640; scaled with input pixels and channel width), against the board's free RAM
-  (PSRAM minus ~1 MB for the camera driver, Wi-Fi and stacks). yolo11n needs 3.3 MB: it fits
+  (PSRAM minus 1-2 MB for the camera driver, Wi-Fi and stacks). yolo11n needs 3.3 MB: it fits
   an ESP32-S3 (7 MB free), not a classic ESP32 (3 MB).
 - **The detections are the float model's.** On an ESP the network would be quantised to
   int8 (ESP-PPQ). That costs some accuracy, which is not modelled: check your quantised
@@ -197,7 +209,7 @@ py -3.12 -m venv .venv-train
 
 It writes `models/helipad_<model>.onnx` and a `.json` that describes it. The shipped
 models were trained this way (pico 10 min, yolo11n 6 min on an RTX 5070 Ti): mAP50
-0.993 (val) / 0.987 (unseen ground) for pico, 0.994 / 0.994 for yolo11n.
+0.995 (val) / 0.992 (unseen ground) for pico, 0.995 / 0.994 for yolo11n.
 
 **Your own model** (any ultralytics YOLOv8/YOLO11 detector, or anything with the same
 output) needs:
@@ -215,12 +227,13 @@ output) needs:
 (at that size); they price it on the boards. Optional: `family` (`pico` or `yolo11n`,
 which ESP-DL benchmark is closer), `width_multiple` (activation memory), `max_fill` (how
 much of the frame height the pad may fill before your model stops finding it; default
-0.9). The model is checked when it loads: a wrong input size or output layout is an error
-before take-off, not in the air.
+0.9, at most 1: a taller pad is cut at the top and the bottom, and no box can tell its
+centre). The model is checked when it loads: a wrong input size, output layout or value
+in the `.json` is an error before take-off, not in the air.
 
 ## What the simulator taught us
 
-1. **Measure the landing, not the detector.** 100 % vs. 80 % of frames became the same
+1. **Measure the landing, not the detector.** 94 % vs. 75 % of frames became the same
    landing precision. What decided it was the height at which vision stops.
 2. **A box is not a centre.** A network boxes what it sees, so a pad cut by the frame
    edge has its box centre shifted towards the image centre - by up to a radius, at the
@@ -228,8 +241,13 @@ before take-off, not in the air.
    cuts on both sides it is unknown, not "zero".
 3. **Labels have edge cases.** A pad seen very close through a strong lens lost its label
    because part of its rim lay outside where the lens model is valid; ~1 % of the visible
-   pads were missing. The models were retrained after the fix.
-4. **A second board is not free.** On a 34 g drone, the 5-10 g of a vision board cost
+   pads were missing. And a pad seen only at a corner of the frame got the whole pad's box
+   clipped to the frame, up to twice as wide as the piece in view (4 % of the partly
+   visible pads). The models were retrained after both fixes.
+4. **A box's height is not the pad's size.** A tilted view shortens the pad along one
+   axis. Taking the box height as the radius read the range ~4 % long, and 10 % or more
+   for one fix in ten; half the box's longer side is right.
+5. **A second board is not free.** On a 34 g drone, the 5-10 g of a vision board cost
    1-2 of its ~5.7 minutes of hover, and push thrust-to-weight below 2.
 
 ## Sources

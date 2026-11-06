@@ -49,7 +49,7 @@ a Pixhawk, an F405 board or an ESP32.
   and Wi-Fi latency and loss for off-board CV. [Details and results](docs/precision-landing.md).
 - **Vision compared: classical CV vs YOLO, on the boards that would run it.** A plain
   helipad found by Otsu thresholding, by Canny edges, or by YOLO models trained on the
-  simulator's own randomised frames (an 0.8 M-parameter "pico" that fits an ESP32-S3, and
+  simulator's own randomised frames (a 0.8 M-parameter "pico" that fits an ESP32-S3, and
   YOLO11n). Accuracy on ground never seen in training, time per frame on an ESP32, S3, P4,
   Pi Zero 2 W, Pi 5 + Hailo or Jetson, memory fit, and the landings that result. Two-board
   setups (one ESP32 flies, one sees) and your own ONNX models plug in.

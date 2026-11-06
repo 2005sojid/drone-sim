@@ -14,7 +14,6 @@ work takes on the board that would run it.
 
 from __future__ import annotations
 
-import dataclasses
 from dataclasses import dataclass
 
 import cv2
@@ -24,7 +23,7 @@ from drone_sim.companion.devices import Device
 from drone_sim.config import ConfigError
 from drone_sim.perception.aruco import ArucoDetector, TargetObservation
 from drone_sim.perception.classic import EdgeDetector, PadDetection, ThresholdDetector
-from drone_sim.perception.yolo import YoloDetector, pad_centre
+from drone_sim.perception.yolo import YoloDetector
 from drone_sim.physics.scene import (
     ARUCO_DICT,
     HELIPAD_RADIUS_M,
@@ -115,7 +114,7 @@ class Seeker:
         the pad is taller than the frame its box is the frame's top and bottom edge and the
         centre along that axis is unknown (``pad_centre``): 1.0. Measured straight down
         over the pad with the esp32_mini and quad5 cameras, 30 frames per height. An own
-        model may state its own ("max_fill" in its .json)."""
+        model may state its own ("max_fill" in its .json, at most 1 for that reason)."""
         if self.aruco is not None:
             return 0.8
         return float(getattr(self.pad, "max_fill", 0.9))
@@ -136,18 +135,19 @@ class Seeker:
         self._pixels = frame.pixels
         if self.aruco is not None:
             return self.aruco.observe(frame)
-        det = self.pad.best(frame.image)
+        r_expected = self._expected_radius_px(frame)
+        if self._yolo:
+            # A cut-off pad's centre from its uncut side; cut on both axes, with the radius
+            # expected from the height (YoloDetector.detect, pad_centre).
+            det = self.pad.best(frame.image, radius_hint=r_expected)
+        else:
+            det = self.pad.best(frame.image)
         if det is None:
             return None
-        r_expected = self._expected_radius_px(frame)
         if r_expected is not None and 2 * r_expected / frame.image.shape[0] > 1.3 * self.max_fill:
             # Closer than the detector works: what it reports is a guess from a piece of
             # the pad (measured: the centre can be off by more than a radius, either way).
             return None
-        if self._yolo and not det.whole:
-            det = self._uncut(frame, det, r_expected)
-            if det is None:
-                return None  # the frame cuts the pad on both sides: no centre along that axis
         res = pad_offset(frame, det, self.target.size_m / 2, self.body_above_gear_m)
         if res is None:
             return None
@@ -159,16 +159,6 @@ class Seeker:
         cam_w = frame.attitude @ frame.cam_pos_body
         cam_h = frame.altitude + self.body_above_gear_m + cam_w[2] - HELIPAD_TOP_M
         return frame.K[0, 0] * self.target.size_m / 2 / cam_h if cam_h > 0.05 else None
-
-    def _uncut(self, frame: Frame, det: PadDetection, hint: float | None) -> PadDetection | None:
-        """A cut-off pad's centre from its box, with the radius expected from the flight
-        controller's height when the frame cuts the pad on both axes."""
-        h, w = frame.image.shape[:2]
-        found = pad_centre(det.box, w, h, hint)
-        if found is None:
-            return None
-        cx, cy, r = found
-        return dataclasses.replace(det, cx=cx, cy=cy, radius_px=r)
 
     def cost_ms(self, dev: Device) -> float:
         """Time of the last frame's work on ``dev``."""

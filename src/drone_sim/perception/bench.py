@@ -20,6 +20,7 @@ from drone_sim.config import GROUND_STATION, ConfigError, load_profile
 from drone_sim.perception.dataset import generate
 from drone_sim.perception.evaluate import MIN_RADIUS_PX, MIN_VISIBLE, Score, evaluate, height_bucket
 from drone_sim.perception.target import DETECTORS
+from drone_sim.physics.scene import HELIPAD_RADIUS_M, HELIPAD_TOP_M
 
 PAD_DETECTORS = tuple(d for d in DETECTORS if d != "aruco")
 TEST_SEED = 7000  # training uses 100-102, tuning 1000-3001
@@ -55,6 +56,20 @@ class DetectorResult:
     fit_note: dict[str, str] = field(default_factory=dict)
 
 
+def _as_in_flight(det):
+    """detect(sample) as the landing uses it: a YOLO model gets the pad's expected size
+    from the height (Seeker), and keeps only boxes that tell where the centre is."""
+    if not hasattr(det, "family"):  # classical
+        return lambda s: det.detect(s.image)
+
+    def detect(s):
+        cam_h = s.height_m - HELIPAD_TOP_M
+        hint = s.K[0, 0] * HELIPAD_RADIUS_M / cam_h if cam_h > 0.05 else None
+        return det.detect(s.image, radius_hint=hint)
+
+    return detect
+
+
 def run(frames: int = 600, seed: int = TEST_SEED, detectors=PAD_DETECTORS, progress=print):
     profiles = [load_profile(n) for n in ("esp32_mini", "quad5_pi5_hailo", "quad450_jetson")]
     progress(f"rendering {frames} + {frames} test frames (seeds {seed}, {seed + 1})...")
@@ -69,10 +84,11 @@ def run(frames: int = 600, seed: int = TEST_SEED, detectors=PAD_DETECTORS, progr
         except ConfigError as exc:
             progress(f"{name}: skipped ({exc})")
             continue
+        detect = _as_in_flight(det)
         res = DetectorResult(
             name,
-            evaluate(det.detect, seen, height_bucket),
-            evaluate(det.detect, unseen, lambda s: s.ground),
+            evaluate(detect, seen, height_bucket),
+            evaluate(detect, unseen, lambda s: s.ground),
         )
         for dev in boards():
             fit = det.check_fits(dev) if hasattr(det, "check_fits") else None

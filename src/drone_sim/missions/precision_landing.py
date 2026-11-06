@@ -4,14 +4,14 @@ The same logic PX4 / ArduPilot precision landing uses, written as a companion-co
 program that only sees what a real one would see:
 
 * the flight controller's *estimated* position and attitude (noisy GPS or drifting flow);
-* marker observations from ``VisionPipeline``, late by the real pipeline latency;
+* target observations from ``VisionPipeline``, late by the real pipeline latency;
 * commands reach the FC late as well (``CommandChannel``).
 
 Phases::
 
     TAKEOFF -> GOTO (GPS hint of the pad) -> SEARCH (square spiral) -> ALIGN -> FINAL -> LANDED
                                                          ^              |
-                                                         +--- LOST <----+   (marker not seen)
+                                                         +--- LOST <----+   (target not seen)
 
 Latency compensation: each observation is turned into a target position in a local
 *odometry* frame (the integral of the FC's velocity estimate), using where the drone was at
@@ -158,7 +158,7 @@ class PrecisionLanding:
         self.phase = Phase.TAKEOFF
         self.phase_t = 0.0
         self.log: list[tuple[float, str]] = []
-        self.target: np.ndarray | None = None  # marker xy in the odometry frame
+        self.target: np.ndarray | None = None  # target xy in the odometry frame
         self.odom = np.zeros(3)  # integral of the estimated velocity
         # (t, odom) for the last 3 s: longer than any vision latency, link stalls included
         self._odom_hist: deque = deque(maxlen=int(3.0 / vehicle.dt) + 1)
@@ -167,7 +167,7 @@ class PrecisionLanding:
         self.last_h = self.search_alt
         self._h_ref_z = 0.0
         self.retries = 0  # full re-searches
-        self.losses = 0  # brief marker losses
+        self.losses = 0  # brief target losses
         self._align_start: float | None = None
         self.alt_sp = self.search_alt
         self._waypoints: list[np.ndarray] = []
@@ -185,7 +185,7 @@ class PrecisionLanding:
         self._set(Phase.CANCELLED, why)
 
     def target_offset(self):
-        """Estimated marker position relative to the drone (x, y), or None."""
+        """Estimated target position relative to the drone (x, y), or None."""
         return None if self.target is None else self.target - self.odom[:2]
 
     @property
@@ -211,12 +211,12 @@ class PrecisionLanding:
             else:
                 jump = float(np.linalg.norm(new - self.target))
                 if self.n_obs >= 3 and jump > max(1.0, 0.3 * obs.height):
-                    continue  # outlier (bad pose from a half-visible marker)
+                    continue  # outlier (bad pose from a half-visible target)
                 alpha = 0.5 if obs.height > 1.5 else 0.35
                 self.target = self.target + alpha * (new - self.target)
             self.n_obs += 1
             self.last_seen = self.now
-            # Height above the marker now = measured then + what the estimate climbed since.
+            # Height above the target now = measured then + what the estimate climbed since.
             self.last_h = obs.height
             self._h_ref_z = self._odom_at(f.t_capture)[2]
 
@@ -352,7 +352,7 @@ class PrecisionLanding:
         h = self.height_above_pad()
         if self.phase is not Phase.FINAL:
             unseen = self.now - self.last_seen
-            # Below final_h the marker no longer fits the frame. Commit blind only when
+            # Below final_h the target no longer fits the frame. Commit blind only when
             # close and not drifting: from here on nothing can correct the error.
             drift = float(np.hypot(*est.velocity[:2]))
             if h < self.final_h and unseen > 0.5 * p.lost_hold_s and dist < 0.15 and drift < 0.15:
@@ -392,7 +392,7 @@ class PrecisionLanding:
         n = float(np.linalg.norm(vxy))
         if n > vmax:
             vxy *= vmax / n
-        cone = 0.15 + 0.12 * h  # ~7 deg off the vertical: the marker stays well in view
+        cone = 0.15 + 0.12 * h  # ~7 deg off the vertical: the target stays well in view
         rate = p.descent_fast if h > p.slow_below else p.descent_slow
         # Last stretch before the commit height: descend at full rate only within the commit
         # radius, creep while centring, and below final_h hold until centred. With the
@@ -416,7 +416,7 @@ class PrecisionLanding:
         s, st = self.v.state, self.vision.stats
         landed = self.phase is Phase.LANDED
         on_ground = self.phase in (Phase.LANDED, Phase.OFF_PAD)
-        # Error from where the marker really is (the hint is only the GPS guess of it).
+        # Error from where the target really is (the hint is only the GPS guess of it).
         miss = s.position[:2] - np.array(self.target_cfg.xy)
         err = float(np.hypot(*miss)) if on_ground else None
         return LandingReport(

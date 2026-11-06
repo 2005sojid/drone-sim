@@ -13,15 +13,15 @@
   "trained_from": "scratch",
   "epochs": 150,
   "train_imgsz": 256,
-  "train_minutes": 10.0,
+  "train_minutes": 9.6,
   "train_device": "NVIDIA GeForce RTX 5070 Ti",
   "data": "drone-sim dataset (simulator frames, train grounds only)",
   "val": {
-    "mAP50": 0.9934,
-    "mAP50_95": 0.9741
+    "mAP50": 0.9946,
+    "mAP50_95": 0.9844
   },
   "test_unseen_ground": {
-    "mAP50": 0.9873,
-    "mAP50_95": 0.9145
+    "mAP50": 0.9921,
+    "mAP50_95": 0.9392
   }
 }
