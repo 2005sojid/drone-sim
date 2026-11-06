@@ -61,6 +61,7 @@ def test_label_from_straight_above_is_the_pinhole_size():
     assert box.radius_px == pytest.approx(300 * 0.6 / depth, rel=1e-6)
     assert box.visible == pytest.approx(1.0)
     assert box.distance_m == pytest.approx(depth)
+    assert box.radius_m == 0.6
     # Behind the camera: no label.
     assert project_pad(PAD, r_wc, np.array([0.0, 0.0, -1.0]), k, np.zeros(5), (320, 240)) is None
 
@@ -407,6 +408,15 @@ def test_compute_section_errors(tmp_path):
     assert ".nan" in Path(nan).read_text()
     with pytest.raises(ConfigError, match="number of ms"):
         load_profile(nan)
+    # The ground station is checked the same way.
+    f = tmp_path / "g.yaml"
+    f.write_text(yaml.safe_dump(dict(raw, ground_station={**raw["compute"], "benchmarks": {}})))
+    with pytest.raises(ConfigError, match=r"ground_station.*aruco_vga_ms"):
+        load_profile(str(f))
+    # "benchmarks:" left empty with a board named: fine; a list for a board name: an error.
+    assert load_profile(with_compute(device="esp32s3", benchmarks=None)).compute.benchmarks == {}
+    with pytest.raises(ConfigError, match="board name"):
+        load_profile(with_compute(device=["esp32s3"], benchmarks={}))
     # A compute section built in code is checked when it is used.
     with pytest.raises(ConfigError, match="aruco_vga_ms"):
         dv.device_from_compute(ComputeConfig("x", 10.0, 1.0, benchmarks={}), True)
@@ -539,6 +549,38 @@ def test_cv_bench_runs_and_reports():
     text = bench.format_results(res)
     assert "classic-edges" in text and "ESP32-S3" in text
     assert json.loads(bench.to_json(res))[0]["detector"] == "classic-edges"
+
+
+def test_bench_scores_yolo_as_it_flies():
+    """The bench gives a YOLO model the radius expected from the height and the real size
+    of the pad in view (test pads vary in size), as the Seeker does in flight; a
+    classical detector gets the image only."""
+    from drone_sim.perception import bench
+    from drone_sim.perception.dataset import Sample
+    from drone_sim.physics.scene import HELIPAD_TOP_M
+
+    calls = []
+
+    class FakeYolo:
+        family = "pico"
+
+        def detect(self, image, radius_hint=None):
+            calls.append(radius_hint)
+            return []
+
+    class FakeClassic:
+        def detect(self, image):
+            calls.append("image only")
+            return []
+
+    k = np.array([[300.0, 0, 160], [0, 300.0, 120], [0, 0, 1]])
+    small = Box(0, 0, 50, 50, 25, 25, 1.0, 1.0, 25, radius_m=0.42)
+    big = Box(0, 0, 319, 239, 160, 120, 0.5, 1.0, 200, radius_m=0.84)  # the near one
+    s = Sample(np.zeros((240, 320, 3), np.uint8), [small, big], None, k, np.zeros(5), 1.5, 0.0, "x")
+    bench._as_in_flight(FakeYolo())(s)
+    bench._as_in_flight(FakeClassic())(s)
+    assert calls[0] == pytest.approx(300 * 0.84 / (1.5 - HELIPAD_TOP_M))
+    assert calls[1] == "image only"
 
 
 def test_cli_checks_the_detector_before_flying():

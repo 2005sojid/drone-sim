@@ -85,6 +85,7 @@ class Box:
     distance_m: float  # camera to pad centre
     radius_px: float  # largest rim-to-centre distance in the image (~ the semi-major axis,
     # 1-2 % more when tilted); scoring uses it as the pad's size, not for distances
+    radius_m: float = 0.0  # the pad's real radius (test pads vary in size)
 
     @property
     def size(self) -> float:
@@ -227,6 +228,7 @@ def project_pad(pad: Pad, r_wc: np.ndarray, c_w: np.ndarray, k_mat, dist, size) 
         float(share) if not partial else float(min(0.5, share)),
         float(np.linalg.norm(pts_c[-1])),
         float(np.max(np.linalg.norm(uv[:-1] - uv[-1], axis=1))),
+        float(pad.radius),
     )
 
 

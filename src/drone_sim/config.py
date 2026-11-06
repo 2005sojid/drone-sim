@@ -6,6 +6,7 @@ calculator read only these dataclasses, so swapping a motor or a battery is a YA
 
 from __future__ import annotations
 
+import dataclasses
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -452,11 +453,15 @@ def _build(cls: type, data: dict[str, Any], where: str) -> Any:
         raise ConfigError(f"{where}: {exc}") from None
 
 
-def _check_compute(c: ComputeConfig, where: str) -> None:
+def _check_compute(c: ComputeConfig, where: str) -> ComputeConfig:
     """Benchmarks are positive milliseconds; without a catalogue ``device`` they must
     include ``aruco_vga_ms``, which prices all classical CV on that computer."""
     from drone_sim.companion.devices import DEVICES, check_device  # (it imports this module)
 
+    if c.benchmarks is None:  # "benchmarks:" with nothing after it
+        c = dataclasses.replace(c, benchmarks={})
+    if c.device is not None and not isinstance(c.device, str):
+        raise ConfigError(f"{where}: device must be a board name, got {c.device!r}")
     if not isinstance(c.benchmarks, dict):
         raise ConfigError(f"{where}: benchmarks must be a mapping, e.g. {{aruco_vga_ms: 2.0}}")
     for key, ms in c.benchmarks.items():
@@ -471,6 +476,7 @@ def _check_compute(c: ComputeConfig, where: str) -> None:
             f"{where}: benchmarks need aruco_vga_ms (ms per 640x480 frame; it prices "
             f"classical CV) - or set device to one of {', '.join(DEVICES)}"
         )
+    return c
 
 
 def _positive(where: str, **values: float) -> None:
@@ -565,13 +571,13 @@ def parse_profile(raw: dict[str, Any], source: Path | None = None) -> DroneConfi
     compute = None
     if raw.get("compute") is not None:
         compute = _build(ComputeConfig, _section(raw, "compute", where), f"{where} [compute]")
-        _check_compute(compute, f"{where} [compute]")
+        compute = _check_compute(compute, f"{where} [compute]")
     ground = GROUND_STATION
     if raw.get("ground_station") is not None:
         ground = _build(
             ComputeConfig, _section(raw, "ground_station", where), f"{where} [ground_station]"
         )
-        _check_compute(ground, f"{where} [ground_station]")
+        ground = _check_compute(ground, f"{where} [ground_station]")
     sensors = _build(SensorsConfig, raw.get("sensors", {}) or {}, f"{where} [sensors]")
     if sensors.velocity_source not in ("gps", "flow", "none"):
         raise ConfigError(f"{where} [sensors]: velocity_source must be 'gps', 'flow' or 'none'")

@@ -36,8 +36,8 @@ micro has none, so there it is added.
 |---|---|---|---|---|---|---|---|---|---|
 | `classic-threshold` | 73 % | 33 % | 40 % | 75 % | 87 % | 22 % | 40 % | 0.2 % of frames | 2 % of r |
 | `classic-edges` | 78 % | 29 % | 42 % | 80 % | 93 % | 33 % | 26 % | 0.4 % of frames | 2 % of r |
-| `yolo-pico` | 94 % | 92 % | 69 % | 100 % | 100 % | 92 % | 92 % | 3.0 % | 3 % |
-| `yolo-yolo11n` | 94 % | 93 % | 69 % | 100 % | 100 % | 92 % | 93 % | 2.8 % | 3 % |
+| `yolo-pico` | 95 % | 92 % | 76 % | 100 % | 100 % | 93 % | 92 % | 2.5 % | 3 % |
+| `yolo-yolo11n` | 95 % | 93 % | 76 % | 100 % | 100 % | 93 % | 93 % | 2.2 % | 3 % |
 
 600 test frames on the training grounds and 600 on the unseen ones; the height columns are
 for the training grounds.
@@ -46,23 +46,27 @@ for the training grounds.
 detections that match no pad, and a second box on a pad already found (a detection on a
 pad that is only partly in view is neither credited nor counted against). The YOLO
 models are scored the way they fly: a cut-off pad's size comes from the height, and a box
-that cannot tell where the centre is (the frame cuts the pad on both sides) is dropped. The centre error is the median distance from the true
+that cannot tell where the centre is (the frame cuts the pad on both sides) is dropped.
+(Test pads are 0.7-1.4x the usual size; the size given to the model is the real one, as
+it would be in flight.) The centre error is the median distance from the true
 centre in pad radii. The grounds "sand" and "tiles" never appear in training or tuning.
 `drone-sim cv-bench` prints this table. The test frames (seeds 7000/7001) were rendered
 after every detector was frozen.
 
 What it shows:
 
-- The learned detectors find the pad in every frame from 1.5 m up, also on ground they
-  have never seen. On a random patch of simulated ground with look-alikes (white discs,
-  rings, squares, letters, cars) that is a large gap. Below 1.5 m the pad is often taller
-  or wider than the frame (13 of their 17 misses there): no box can tell its centre then,
-  so it does not count as found, by any detector.
-- Their false alarms are mostly objects cut by the frame edge (22 of 36 for pico, 20 of
-  33 for yolo11n: a white disc whose H, if it has one, is outside the frame), then a
-  second box on a pad already found (12, 9). A look-alike wholly in view fooled them a
-  few times (2, 4), all but once on the unseen tiles. The classical detectors, which need
-  the round rim and the H, almost never raise one.
+- The learned detectors find the pad in every frame from 1.5 m up on the training
+  grounds, and in 97-100 % on ground they have never seen. On a random patch of simulated
+  ground with look-alikes (white discs, rings, squares, letters, cars) that is a large
+  gap. Each of their misses below 1.5 m (13 of 55 pads) is a pad taller or wider than the
+  frame: a box cannot tell its centre then. (`classic-threshold`, which fits the rim,
+  still finds 7 of these 13.)
+- Their false alarms are mostly boxes touching the frame edge (22 of 30 for pico, 20 of
+  27 for yolo11n), e.g. a white disc whose H, if it has one, is outside the frame. The
+  rest: a second box on a pad already found (4, 2), a pad boxed so far off its centre
+  that it does not count as found (2, 1), and a look-alike wholly in view (2, 4), all but
+  once on the unseen tiles. The classical detectors, which need the round rim and the H,
+  almost never raise one.
 - The classical detectors are good from 1.5 m up on the grounds they were tuned on, and
   weak in two places: close up (the pad no longer fits the frame, so the round rim the
   method relies on is cut) and on light ground (white pad on pale sand: ~10 grey levels
@@ -104,14 +108,14 @@ The bigger drones with their own computers, and wind:
 Ten landings per cell (seeds 10-19: GPS error of the pad's position, sensor errors, link
 losses). Reproduce one with e.g. `drone-sim land esp32_mini --headless --runs 10 --seed 10
 --detector yolo-pico --cv-on esp32s3`. With 10 landings, one landing more or less is noise.
-A repeat agrees to about 1 cm, not exactly: the GPU's anti-aliasing can differ by one grey
-level in a few pixels between runs, and a fix moves with it.
+A repeat usually gives the same numbers; the GPU's anti-aliasing can differ by one grey
+level in a few pixels between runs, which was seen to move a YOLO landing by ~1 cm.
 
 What it shows:
 
 - **The detector is not the bottleneck: the target's size is.** Classical and learned
   detectors land equally well, although one finds the pad in ~75 % of the frames and the
-  other in ~94 %. A landing needs a fix a few times a second, not every frame.
+  other in ~95 %. A landing needs a fix a few times a second, not every frame.
 - **On the micro, ArUco lands 2-3 times more precisely** (4-5 cm against 9-16 cm, and
   21 cm for YOLO on the classic ESP32). On the GPS quads both land 8-16 cm off: their GPS
   velocity error dominates either way. Not
@@ -233,7 +237,7 @@ in the `.json` is an error before take-off, not in the air.
 
 ## What the simulator taught us
 
-1. **Measure the landing, not the detector.** 94 % vs. 75 % of frames became the same
+1. **Measure the landing, not the detector.** 95 % vs. 75 % of frames became the same
    landing precision. What decided it was the height at which vision stops.
 2. **A box is not a centre.** A network boxes what it sees, so a pad cut by the frame
    edge has its box centre shifted towards the image centre - by up to a radius, at the
@@ -242,8 +246,8 @@ in the `.json` is an error before take-off, not in the air.
 3. **Labels have edge cases.** A pad seen very close through a strong lens lost its label
    because part of its rim lay outside where the lens model is valid; ~1 % of the visible
    pads were missing. And a pad seen only at a corner of the frame got the whole pad's box
-   clipped to the frame, up to twice as wide as the piece in view (4 % of the partly
-   visible pads). The models were retrained after both fixes.
+   clipped to the frame, for 3-4 % of the partly visible pads more than 1.5 times (up to
+   several times) as wide or tall as the piece in view. The models were retrained after both fixes.
 4. **A box's height is not the pad's size.** A tilted view shortens the pad along one
    axis. Taking the box height as the radius read the range ~4 % long, and 10 % or more
    for one fix in ten; half the box's longer side is right.

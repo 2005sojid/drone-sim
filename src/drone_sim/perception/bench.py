@@ -58,16 +58,26 @@ class DetectorResult:
 
 def _as_in_flight(det):
     """detect(sample) as the landing uses it: a YOLO model gets the pad's expected size
-    from the height (Seeker), and keeps only boxes that tell where the centre is."""
+    from the height (Seeker), and keeps only boxes that tell where the centre is.
+
+    In flight the pad's size is known; the test pads vary (0.7-1.4x), so the hint is the
+    real size of the pad that is nearest (largest in the image)."""
     if not hasattr(det, "family"):  # classical
         return lambda s: det.detect(s.image)
 
     def detect(s):
-        cam_h = s.height_m - HELIPAD_TOP_M
-        hint = s.K[0, 0] * HELIPAD_RADIUS_M / cam_h if cam_h > 0.05 else None
-        return det.detect(s.image, radius_hint=hint)
+        return det.detect(s.image, radius_hint=radius_hint(s))
 
     return detect
+
+
+def radius_hint(s) -> float | None:
+    """The pad's radius in pixels expected from the camera height, as the Seeker has it."""
+    cam_h = s.height_m - HELIPAD_TOP_M
+    if cam_h <= 0.05:
+        return None
+    size_m = max(s.boxes, key=lambda b: b.radius_px).radius_m if s.boxes else 0.0
+    return s.K[0, 0] * (size_m or HELIPAD_RADIUS_M) / cam_h
 
 
 def run(frames: int = 600, seed: int = TEST_SEED, detectors=PAD_DETECTORS, progress=print):
