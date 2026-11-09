@@ -41,6 +41,7 @@ class Vehicle:
         sensors: str = "realistic",
         seed: int = 0,
         ambient_c: float = 25.0,
+        scene=None,
     ) -> None:
         if sensors not in ("realistic", "ideal"):
             raise ValueError("sensors must be 'realistic' or 'ideal'")
@@ -48,7 +49,9 @@ class Vehicle:
         self.seed = seed
         self.sensors_mode = sensors
         self.wind_cfg = wind or WindConfig()
-        self.sim = DroneSim(self.cfg, timestep, wind=self.wind_cfg, seed=seed, ambient_c=ambient_c)
+        self.sim = DroneSim(
+            self.cfg, timestep, wind=self.wind_cfg, seed=seed, ambient_c=ambient_c, scene=scene
+        )
         self.fc = FlightController(self.cfg, self.sim.airframe)
         self._new_estimator()
         self.sticks = Sticks()

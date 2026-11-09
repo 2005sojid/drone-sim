@@ -26,6 +26,9 @@ class WindConfig:
     direction_deg: float = 0.0
     gust_mps: float = 0.0  # 1-sigma gust strength
     gust_timescale_s: float = 2.0
+    # Outdoors the wind is given at 10 m and weaker near the ground (log profile). Indoors
+    # a draft (a fan, an air conditioner, an open window) is given where the drone is.
+    shear: bool = True
 
     @property
     def calm(self) -> bool:
@@ -57,5 +60,6 @@ class Wind:
         """Air velocity in the world frame at a height above ground (m/s)."""
         if self.cfg.calm:
             return np.zeros(3)
-        mean = self.cfg.speed_mps * shear_factor(height) * self._mean_dir
-        return mean + self.gust * min(1.0, shear_factor(height) + 0.3)
+        k = shear_factor(height) if self.cfg.shear else 1.0
+        mean = self.cfg.speed_mps * k * self._mean_dir
+        return mean + self.gust * min(1.0, k + 0.3)

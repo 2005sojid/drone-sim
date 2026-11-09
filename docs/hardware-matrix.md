@@ -55,6 +55,12 @@ at least 48 of 50 land within it (95 %, and the 95 % Wilson interval's lower end
 A dock with fixed charging contacts that must meet within a few centimetres needs
 mechanical centring, whatever the drone carries.
 
+**Simulated since:** a small marker at the landing point beside the big one, plus contacts that do not need
+the drone to land within a few centimetres. Copper strips the drone lands turned 30° to
+charge wherever it lands within ±10 cm, so the 3–7 cm the micro achieves is enough
+([dock.md](dock.md)). Mechanical centring (a funnel) turned out worse for the micro: its
+props sit too low for walls high enough to centre it.
+
 ## What each choice is worth
 
 Averaged over the other factors (share of runs within 15 cm in calm air / within 25 cm at

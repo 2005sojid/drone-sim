@@ -154,6 +154,19 @@ def _f(values) -> str:
     return " ".join(f"{v:.5g}" for v in values)
 
 
+def leg_geometry(af: Airframe) -> tuple[list[tuple[float, float]], float, float, float]:
+    """Landing legs in the body frame: (x, y) of each leg, its top and bottom z (capsule
+    end centres) and its radius. The lowest point of a foot is ``bottom - radius``.
+
+    Landing gear sits under the arms, 70 % of the way out (as on an F450 with legs), never
+    inside the body. A stance as narrow as the body tips over at ~20 deg with tall legs."""
+    hx, hy, hz = af.body_half
+    leg_r = max(0.002, min(hx, hy) * 0.08)
+    leg_r_xy = max(0.7 * af.arm_length, 0.7 * math.hypot(hx, hy)) / math.sqrt(2)
+    xy = [(sx * leg_r_xy, sy * leg_r_xy) for sx in (1, -1) for sy in (1, -1)]
+    return xy, 0.0, -hz - af.leg_height + leg_r, leg_r
+
+
 def _camera_axes(tilt_deg: float) -> str:
     """xyaxes for a body-mounted camera looking forward, tilted up by ``tilt_deg``."""
     t = math.radians(tilt_deg)
@@ -168,10 +181,10 @@ def _drone_xml(
     spawn: tuple[float, float, float],
     sun_dir: tuple[float, float, float] = (0.15, 0.1, -1.0),
     sun_diffuse: float = 0.55,
+    yaw_deg: float = 0.0,
 ) -> str:
     hx, hy, hz = af.body_half
     arm_r = max(0.0035, af.arm_length * 0.035)
-    leg_r = max(0.002, min(hx, hy) * 0.08)
     parts: list[str] = []
 
     parts.append(
@@ -204,20 +217,13 @@ def _drone_xml(
             'contype="0" conaffinity="0" group="1"/>'
         )
 
-    # Landing gear sits under the arms, 70 % of the way out (as on an F450 with legs), never
-    # inside the body. A stance as narrow as the body tips over at ~20 deg with tall legs.
-    leg_len = af.leg_height
-    leg_r_xy = max(0.7 * af.arm_length, 0.7 * math.hypot(hx, hy)) / math.sqrt(2)
-    for sx in (1, -1):
-        for sy in (1, -1):
-            lx, ly = sx * leg_r_xy, sy * leg_r_xy
-            top = 0.0  # from the arm down; the foot (and so the rest height) is unchanged
-            bottom = -hz - leg_len + leg_r
-            parts.append(
-                f'<geom name="leg{sx}{sy}" type="capsule" '
-                f'fromto="{lx:.5g} {ly:.5g} {top:.5g} {lx:.5g} {ly:.5g} {bottom:.5g}" '
-                f'size="{leg_r:.5g}" rgba="0.25 0.25 0.28 1" friction="1.0 0.01 0.001"/>'
-            )
+    legs, top, bottom, leg_r = leg_geometry(af)
+    for i, (lx, ly) in enumerate(legs):
+        parts.append(
+            f'<geom name="leg{i}" type="capsule" '
+            f'fromto="{lx:.5g} {ly:.5g} {top:.5g} {lx:.5g} {ly:.5g} {bottom:.5g}" '
+            f'size="{leg_r:.5g}" rgba="0.25 0.25 0.28 1" friction="1.0 0.01 0.001"/>'
+        )
 
     cam = cfg.camera
     # A forward camera sits on the nose; one tilted steeply down is mounted under the
@@ -245,7 +251,7 @@ def _drone_xml(
     inertia = _f(af.inertia)
     body = "\n      ".join(parts)
     return f"""
-    <body name="{DRONE_BODY}" pos="{_f(spawn)}">
+    <body name="{DRONE_BODY}" pos="{_f(spawn)}" euler="0 0 {yaw_deg:.6g}">
       <freejoint name="root"/>
       <inertial pos="0 0 0" mass="{af.mass:.6g}" diaginertia="{inertia}"/>
       {body}
@@ -354,13 +360,20 @@ def build_mjcf(
     sun_dir: tuple[float, float, float] = (0.15, 0.1, -1.0),
     sun_diffuse: float = 0.55,
     ambient: float = 0.35,
+    assets_xml: str = "",
+    spawn_z: float = 0.011,
+    spawn_yaw_deg: float = 0.0,
 ) -> str:
     """The scene. ``scenery``, the ground and the light can be replaced (the CV dataset
-    generator does, to vary what a detector sees); by default it is the training field."""
+    generator does, to vary what a detector sees; a room with a dock does too); by default
+    it is the training field. ``assets_xml``: extra textures and materials the scenery
+    uses. ``spawn_z``: height of the surface the drone starts on (the field's pad: 11 mm)."""
     af = Airframe.from_config(cfg)
     scenery = _scenery_xml() if scenery is None else scenery
-    spawn = (spawn_xy[0], spawn_xy[1], af.rest_height + 0.011)  # on top of the pad
+    spawn = (spawn_xy[0], spawn_xy[1], af.rest_height + spawn_z)
     extent = max(1.0, af.arm_length * 8)
+    # A built-in texture needs a size; an image (file="...") has its own.
+    size_attr = "" if "file=" in ground_texture else ' width="512" height="512"'
     return f"""<mujoco model="drone-sim:{cfg.name}">
   <compiler angle="degree"/>
   <option timestep="{timestep}" integrator="implicitfast" gravity="0 0 -9.81"/>
@@ -376,11 +389,12 @@ def build_mjcf(
   <asset>
     <texture name="sky" type="skybox" builtin="gradient" rgb1="0.45 0.62 0.86"
              rgb2="0.88 0.93 0.98" width="512" height="3072"/>
-    <texture name="grid" type="2d" {ground_texture} width="512" height="512"/>
+    <texture name="grid" type="2d" {ground_texture}{size_attr}/>
     <material name="ground" texture="grid" texrepeat="{ground_repeat:.3g} {ground_repeat:.3g}"
               texuniform="true" reflectance="0.0"/>
     <texture name="aruco" type="2d" file="aruco_landing.png"/>
     <material name="aruco" texture="aruco" specular="0.05" shininess="0.1"/>
+    {assets_xml}
   </asset>
   <worldbody>
     <light name="sky_fill" directional="true" castshadow="false" pos="0 0 50"
@@ -388,7 +402,7 @@ def build_mjcf(
     <geom name="ground" type="plane" size="150 150 0.1" material="ground"
           friction="1.0 0.01 0.001"/>
     {scenery}
-    {_drone_xml(cfg, af, spawn, sun_dir, sun_diffuse)}
+    {_drone_xml(cfg, af, spawn, sun_dir, sun_diffuse, spawn_yaw_deg)}
   </worldbody>
 </mujoco>
 """

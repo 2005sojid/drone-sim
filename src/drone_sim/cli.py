@@ -185,6 +185,127 @@ def cmd_matrix(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_dock(args: argparse.Namespace) -> int:
+    """Fly back to a charging dock and land on it (missions/docking.py)."""
+    import csv
+    from pathlib import Path
+
+    from drone_sim.missions import docking
+
+    if args.sweep:
+        args.runs = args.runs or 50
+        cases = docking.SWEEP
+        if args.cases:
+            want = {c.strip() for c in args.cases.split(",")}
+            unknown = want - {c.label for c in cases}
+            if unknown:
+                print(f"no such setup: {', '.join(sorted(unknown))}; the setups are: "
+                      f"{', '.join(c.label for c in docking.SWEEP)}")  # fmt: skip
+                return 2
+            cases = tuple(c for c in cases if c.label in want)
+        n = len(cases) * args.runs
+        print(f"{len(cases)} setups x {args.runs} flights = {n}, results -> {args.out}")
+        done = [0]
+
+        def progress(_row):
+            done[0] += 1
+            if done[0] % 100 == 0:
+                print(f"  {done[0]} flights done", flush=True)
+
+        rows = docking.sweep(cases, args.runs, args.seed, args.jobs, progress)
+        out = Path(args.out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        keys = sorted({k for r in rows for k in r}, key=lambda k: (k not in ("case", "seed"), k))
+        with out.open("w", newline="", encoding="utf-8") as fh:
+            w = csv.DictWriter(fh, keys)
+            w.writeheader()
+            w.writerows(sorted(rows, key=lambda r: (r["case"], r["seed"])))
+        print(docking.format_sweep(rows, cases))
+        errors = [r for r in rows if r.get("phase") == "ERROR"]
+        if errors:  # a setup that could not fly is a bug, not a missed dock
+            print(f"{len(errors)} flights could not start, e.g. {errors[0]['reason']}")
+            return 1
+        return 0
+    if args.cases:
+        print("--cases picks setups for --sweep; add --sweep")
+        return 2
+    args.runs = args.runs or 1
+    case = docking.Case(
+        "cli",
+        args.airframe,
+        args.dock,
+        args.surface,
+        args.draft,
+        args.sun,
+        args.friction,
+        room_file=args.room or "",
+    )
+    try:  # a typo should say so, not fly and report "not charging"
+        docking.check_case(case)
+    except (ValueError, OSError) as e:
+        print(e)
+        return 2
+    ok = errors = 0
+    for i in range(args.runs):
+        row = docking.fly_case(case, args.seed + i)
+        if row.get("phase") == "ERROR":  # a bug, not a missed dock
+            print(f"seed {row['seed']}: could not fly: {row['reason']}")
+            errors += 1
+            continue
+        ok += bool(row["charging"])
+        state = "CHARGING" if row["charging"] else "not charging"
+        offset = row.get("offset_cm", "")
+        print(f"seed {row['seed']}: {state} ({row['reason'] or row['phase']}), "
+              f"{offset} cm from the landing point")  # fmt: skip
+    if args.runs > 1:
+        print(f"{ok}/{args.runs} charging")
+    return 1 if errors else 0
+
+
+def cmd_floor_photo(args: argparse.Namespace) -> int:
+    """A phone photo of the floor around a printed marker -> a top-down floor tile."""
+    from pathlib import Path
+
+    import cv2
+    import numpy as np
+
+    from drone_sim.realworld import marker_sheet, rectify_floor
+
+    def save(img) -> None:
+        ok, buf = cv2.imencode(Path(args.out).suffix or ".png", img)
+        if not ok:
+            raise SystemExit(f"{args.out}: cannot write that image type (use .png)")
+        Path(args.out).write_bytes(buf.tobytes())
+
+    if args.print_marker:
+        save(marker_sheet(args.marker_size))
+        print(f"{args.out}: print it at 100 % (300 dpi); its black square should be "
+              f"{args.marker_size * 100:.1f} cm: measure it, that is --marker-size")  # fmt: skip
+        return 0
+    if not args.photo:
+        print("give a photo, or --print-marker")
+        return 2
+    try:
+        img = cv2.imdecode(np.frombuffer(Path(args.photo).read_bytes(), np.uint8), cv2.IMREAD_COLOR)
+    except (OSError, cv2.error):  # missing, unreadable or empty
+        img = None
+    if img is None:
+        heic = Path(args.photo).suffix.lower() in (".heic", ".heif")
+        print(f"{args.photo}: " + ("HEIC, which OpenCV cannot read: export it as JPEG (or set "
+              "the iPhone's Camera > Formats to Most Compatible)" if heic else
+              "not found, or not an image"))  # fmt: skip
+        return 2
+    tile, covered = rectify_floor(img, args.marker_size, args.size, args.px)
+    save(tile)
+    print(f"{args.out}: {args.size:g} x {args.size:g} m, {args.px} px "
+          f"({args.size / args.px * 1000:.1f} mm per pixel)")  # fmt: skip
+    if covered < 0.9:
+        print(f"  the photo covered only {covered:.0%} of it; the rest is filled in: "
+              "photograph from higher or make --size smaller")  # fmt: skip
+    print(f"  in the room's YAML: floor_photo: {args.out}  floor_tile_m: {args.size:g}")
+    return 0
+
+
 def cmd_info(args: argparse.Namespace) -> int:
     from drone_sim.calc import format_report
 
@@ -477,6 +598,45 @@ def build_parser() -> argparse.ArgumentParser:
     )
     mx.add_argument("--summary", action="store_true", help="only summarize the CSV")
     mx.set_defaults(func=cmd_matrix)
+
+    dk = sub.add_parser(
+        "dock",
+        help="fly back to a charging dock in a room or a yard; does it charge?",
+    )
+    dk.add_argument("--dock", default="strips_aligned",
+                    help="strips_aligned, strips, plates, funnel (dock.py)")  # fmt: skip
+    dk.add_argument("--airframe", default="esp32_mini",
+                    help="a profile, or build:<name> (as in the matrix)")  # fmt: skip
+    dk.add_argument("--surface", default="laminate",
+                    help="carpet, laminate, plain; grass, paving, concrete (a yard)")  # fmt: skip
+    dk.add_argument("--draft", type=float, default=0.0,
+                    help="m/s: a fan indoors, the wind at 10 m in a yard")  # fmt: skip
+    dk.add_argument("--sun", default="none", help="none, daylight, strong (a yard's rangefinder)")
+    dk.add_argument("--friction", type=float, default=None, help="feet on the dock (0.4)")
+    dk.add_argument("--room", default=None,
+                    help="a real room YAML (docs/real-world.md), not --surface")  # fmt: skip
+    dk.add_argument("--runs", type=int, default=None,
+                    help="flights, each its own room layout (default 1; 50 per setup with "
+                    "--sweep)")  # fmt: skip
+    dk.add_argument("--seed", type=int, default=0, help="first seed")
+    dk.add_argument("--sweep", action="store_true",
+                    help="fly the set of setups in missions/docking.py SWEEP")  # fmt: skip
+    dk.add_argument("--cases", default="", help="with --sweep: only these labels (a,b,...)")
+    dk.add_argument("--jobs", type=int, default=None, help="with --sweep: parallel processes")
+    dk.add_argument("--out", default="results/docking.csv", help="with --sweep: CSV of flights")
+    dk.set_defaults(func=cmd_dock)
+
+    fp = sub.add_parser(
+        "floor-photo", help="a phone photo of your floor (with a printed marker) -> floor tile"
+    )
+    fp.add_argument("photo", nargs="?", help="the photo (jpg/png)")
+    fp.add_argument("--marker-size", type=float, default=0.15,
+                    help="the printed marker's black square, m (measure it)")  # fmt: skip
+    fp.add_argument("--size", type=float, default=1.0, help="tile side, m")
+    fp.add_argument("--px", type=int, default=1024, help="tile side, pixels")
+    fp.add_argument("--out", default="floor.png", help="the tile (or the marker to print)")
+    fp.add_argument("--print-marker", action="store_true", help="write the marker to print")
+    fp.set_defaults(func=cmd_floor_photo)
 
     info = sub.add_parser("info", help="thrust, hover throttle, flight time of a profile")
     info.add_argument("profiles", nargs="*", help="profile names or YAML paths (default: all)")

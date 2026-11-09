@@ -7,7 +7,7 @@
 A hardware-agnostic quadcopter simulator: motors, propellers, battery and onboard computer
 are parameters, not assumptions. The physics follows from the parts you pick.
 
-[Русская версия](README.ru.md) · [Drone constructor](docs/constructor.md) · [How it works](docs/how-it-works.md) · [Precision landing](docs/precision-landing.md) · [Vision: classical vs YOLO](docs/vision.md) · [Choosing hardware](docs/hardware.md) · [Hardware matrix](docs/hardware-matrix.md) · [How real are the numbers](docs/validation.md) · [Performance & laptops](docs/performance.md)
+[Русская версия](README.ru.md) · [Drone constructor](docs/constructor.md) · [How it works](docs/how-it-works.md) · [Precision landing](docs/precision-landing.md) · [Vision: classical vs YOLO](docs/vision.md) · [Choosing hardware](docs/hardware.md) · [Hardware matrix](docs/hardware-matrix.md) · [Charging dock](docs/dock.md) · [Your own room](docs/real-world.md) · [Buying the hardware](docs/hardware-sourcing.md) · [How real are the numbers](docs/validation.md) · [Performance & laptops](docs/performance.md)
 
 ![demo flight](docs/media/demo.gif)
 
@@ -54,6 +54,10 @@ a Pixhawk, an F405 board or an ESP32.
   Pi Zero 2 W, Pi 5 + Hailo or Jetson, memory fit, and the landings that result. Two-board
   setups (one ESP32 flies, one sees) and your own ONNX models plug in.
   [Details and results](docs/vision.md).
+- **Landing on a charging dock.** Copper strips on a board, sprung feet through diode
+  bridges, charging judged from MuJoCo's own contacts after the drone settles. Four dock
+  designs flown in rooms and yards drawn from a seed, or in your own room from a YAML
+  file and a photo of your floor. [Dock](docs/dock.md) · [Your room](docs/real-world.md).
 - **Fly it** with the keyboard, any gamepad, or a **real RC transmitter over USB**
   (EdgeTX/OpenTX radios appear as joysticks). Learn on the same radio you will fly.
 - **Three views:** chase camera, the drone's own FPV camera (mount, tilt, FOV and

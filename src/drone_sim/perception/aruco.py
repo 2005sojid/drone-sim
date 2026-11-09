@@ -22,6 +22,7 @@ class MarkerDetection:
     position_cam: np.ndarray  # marker centre in the OpenCV camera frame, m
     size_px: float  # mean edge length in the image
     reprojection_error: float  # px
+    rotation_cam: np.ndarray | None = None  # marker axes in the camera frame (3x3)
 
     @property
     def distance(self) -> float:
@@ -35,6 +36,7 @@ class TargetObservation:
     t_capture: float
     offset_world: np.ndarray  # target minus drone, x/y/z in world axes (z < 0: below)
     detection: MarkerDetection
+    yaw_world: float | None = None  # the target's heading (rad), when the marker gives it
 
     @property
     def height(self) -> float:
@@ -46,8 +48,20 @@ class TargetObservation:
 
 
 class ArucoDetector:
-    def __init__(self, marker_sizes: dict[int, float], dictionary: int) -> None:
+    """``marker_sizes``: id -> black-square edge (m). ``offsets``: id -> where the marker's
+    centre is in the target's frame (x, y, m); the target is then the point those offsets
+    are measured from (a dock's landing point), found from whichever marker is in view.
+    Marker axes: x to the right of the printed sheet, y up it, as OpenCV's corner order
+    defines them; the target frame is the marker's frame (a dock prints them unrotated)."""
+
+    def __init__(
+        self,
+        marker_sizes: dict[int, float],
+        dictionary: int,
+        offsets: dict[int, tuple[float, float]] | None = None,
+    ) -> None:
         self.marker_sizes = marker_sizes
+        self.offsets = offsets or {}
         params = cv2.aruco.DetectorParameters()
         params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
         self.detector = cv2.aruco.ArucoDetector(
@@ -76,7 +90,14 @@ class ArucoDetector:
             err = float(np.mean(np.linalg.norm(proj.reshape(4, 2) - img_pts, axis=1)))
             edges = np.linalg.norm(np.roll(img_pts, -1, axis=0) - img_pts, axis=1)
             found.append(
-                MarkerDetection(int(marker_id), img_pts, tvec.ravel(), float(edges.mean()), err)
+                MarkerDetection(
+                    int(marker_id),
+                    img_pts,
+                    tvec.ravel(),
+                    float(edges.mean()),
+                    err,
+                    cv2.Rodrigues(rvec)[0],
+                )
             )
         return found
 
@@ -96,4 +117,11 @@ class ArucoDetector:
         if not detections:
             return None
         best = max(detections, key=lambda d: d.size_px)
-        return TargetObservation(frame.t_capture, self.to_world_offset(frame, best), best)
+        offset = self.to_world_offset(frame, best)
+        yaw = None
+        if best.rotation_cam is not None:
+            r_wm = frame.attitude @ frame.cam_to_body @ best.rotation_cam  # marker -> world
+            yaw = float(np.arctan2(r_wm[1, 0], r_wm[0, 0]))
+            ox, oy = self.offsets.get(best.marker_id, (0.0, 0.0))
+            offset = offset - r_wm @ np.array([ox, oy, 0.0])
+        return TargetObservation(frame.t_capture, offset, best, yaw)

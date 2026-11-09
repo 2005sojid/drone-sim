@@ -40,8 +40,18 @@ from drone_sim.sensors.camera import Frame
 class Target:
     name: str
     xy: tuple[float, float]  # where it really is (the mission only gets a GPS hint of it)
-    size_m: float  # marker edge / pad diameter
+    size_m: float  # marker edge / pad diameter (the largest marker: it sets the search height)
     min_px: float  # smallest image size (px) at which the detector still finds it
+    # A set of ArUco markers (id, edge m, x, y in the target frame) instead of the one at
+    # the centre; the target is the origin of those offsets (a dock's landing point).
+    markers: tuple[tuple[int, float, float, float], ...] = ()
+    yaw_deg: float = 0.0  # where the target frame points (the truth, for reports)
+    land_yaw_deg: float | None = None  # heading to land at, relative to it; None: any
+    final_size_m: float | None = None  # the marker in view last, at the landing point
+
+    @property
+    def is_aruco(self) -> bool:
+        return self is ARUCO or bool(self.markers)
 
 
 ARUCO = Target("ArUco marker", LANDING_TARGET_XY, LANDING_MARKER_SIZE_M, 26.0)
@@ -83,9 +93,16 @@ class Seeker:
         self.aruco = None
         self.pad = None
         if detector == "aruco":
-            if target is not ARUCO:
-                raise ConfigError("the ArUco detector only finds the ArUco marker")
-            self.aruco = ArucoDetector({LANDING_MARKER_ID: LANDING_MARKER_SIZE_M}, ARUCO_DICT)
+            if not target.is_aruco:
+                raise ConfigError("the ArUco detector only finds ArUco markers")
+            if target.markers:
+                self.aruco = ArucoDetector(
+                    {i: size for i, size, _, _ in target.markers},
+                    ARUCO_DICT,
+                    {i: (x, y) for i, _, x, y in target.markers},
+                )
+            else:
+                self.aruco = ArucoDetector({LANDING_MARKER_ID: LANDING_MARKER_SIZE_M}, ARUCO_DICT)
         elif detector == "classic-threshold":
             self.pad = ThresholdDetector()
         elif detector == "classic-edges":

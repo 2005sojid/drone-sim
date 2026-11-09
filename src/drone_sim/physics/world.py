@@ -97,16 +97,38 @@ class DroneSim:
         wind: WindConfig | None = None,
         seed: int = 0,
         ambient_c: float = 25.0,
+        scene=None,
     ) -> None:
+        """``scene``: a ``physics.room.SceneParts`` (a room with a dock...); None: the
+        training field."""
         self.cfg = cfg
         self.dt = timestep
+        self.scene = scene
         self.ambient_c = ambient_c
         self.rho = air_density(ambient_c)
         self.seed = seed
         self.airframe = Airframe.from_config(cfg)
         self.n = self.airframe.motor_count
         self.rotors = RotorModel.from_config(cfg, ambient_c)
-        self.model = mujoco.MjModel.from_xml_string(build_mjcf(cfg, timestep), scene_assets())
+        if scene is None:
+            xml, assets = build_mjcf(cfg, timestep), scene_assets()
+        else:
+            xml = build_mjcf(
+                cfg,
+                timestep,
+                spawn_xy=scene.spawn_xy,
+                scenery=scene.scenery_xml,
+                ground_texture=scene.ground_texture,
+                ground_repeat=scene.ground_repeat,
+                sun_dir=scene.sun_dir,
+                sun_diffuse=scene.sun_diffuse,
+                ambient=scene.ambient,
+                assets_xml=scene.assets_xml,
+                spawn_z=scene.spawn_z,
+                spawn_yaw_deg=scene.spawn_yaw_deg,
+            )
+            assets = scene_assets() | scene.assets
+        self.model = mujoco.MjModel.from_xml_string(xml, assets)
         self.wind_cfg = wind
         # Induced velocity in hover: the scale of the vortex ring state.
         self._v_hover = float(

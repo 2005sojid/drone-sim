@@ -57,6 +57,19 @@ DONE = (Phase.LANDED, Phase.OFF_PAD, Phase.CRASHED, Phase.CANCELLED)
 @dataclass
 class LandingParams:
     search_alt: float | None = None  # None: derived from the camera (target >= its min_px)
+    min_search_alt: float = 2.0  # bounds of the derived one: outdoors 2-8 m,
+    max_search_alt: float = 8.0  # indoors under the ceiling
+    bounds: tuple[float, float, float, float] | None = None  # x0, x1, y0, y1: stay inside
+    yaw_kp: float = 1.5  # 1/s, heading error -> yaw rate (when the target sets a heading)
+    yaw_tol_deg: float = 5.0  # heading error allowed at the commit
+    # The blind final descent starts only this close (estimated) and this still: a field
+    # forgives 10 cm, a dock's contacts a few.
+    commit_radius_m: float = 0.10  # plus 6 cm per metre of height
+    commit_drift_mps: float = 0.2
+    # Below the commit height, hold until committed. Without it the descent goes on
+    # within the cone and, with a tight commit, touches down uncommitted: still steering
+    # sideways on the ground, on an optical flow that is blind under 8 cm.
+    hold_above_final: bool = False
     hint_xy: tuple[float, float] | None = None  # None: the target's true position
     hint_error_m: float = 1.5  # how wrong the pad's surveyed GPS coordinate is
     cruise_speed: float = 3.0
@@ -138,16 +151,27 @@ class PrecisionLanding:
         self.target_cfg = pipeline.target
         hint = self.p.hint_xy if self.p.hint_xy is not None else self.target_cfg.xy
         self.hint = np.array(hint) + err * np.array([math.cos(ang), math.sin(ang)])
+        if self.p.bounds is not None:  # a remembered spot is never over the furniture
+            x0, x1, y0, y1 = self.p.bounds
+            self.hint = np.array([min(max(self.hint[0], x0), x1), min(max(self.hint[1], y0), y1)])
 
         cam = pipeline.cam_cfg
         self.focal_px = (cam.resolution[1] / 2) / math.tan(math.radians(cam.vertical_fov_deg) / 2)
         size = self.target_cfg.size_m
         self.max_detect_h = size * self.focal_px / self.target_cfg.min_px
-        self.search_alt = self.p.search_alt or float(np.clip(0.8 * self.max_detect_h, 2.0, 8.0))
+        self.search_alt = self.p.search_alt or float(
+            np.clip(0.8 * self.max_detect_h, self.p.min_search_alt, self.p.max_search_alt)
+        )
         # Below this the detector no longer finds the target reliably (it fills more of the
-        # frame than the detector copes with): commit to the landing.
+        # frame than the detector copes with): commit to the landing. With a set of markers,
+        # the one at the landing point is the last in view.
         half_vfov = math.radians(cam.vertical_fov_deg) / 2
-        self.final_h = (size / 2) / math.tan(half_vfov) / pipeline.seeker.max_fill + 0.1
+        last = self.target_cfg.final_size_m or size
+        self.final_h = (last / 2) / math.tan(half_vfov) / pipeline.seeker.max_fill + 0.1
+        land_yaw = self.target_cfg.land_yaw_deg
+        self.land_yaw = None if land_yaw is None else math.radians(land_yaw)
+        self.target_yaw: float | None = None  # the target's heading, from the markers
+        self._rise_alt: float | None = None  # lost below final_h: rise to this at once
         footprint = 2 * self.search_alt * math.tan(math.radians(cam.vertical_fov_deg) / 2)
         self.search_spacing = max(0.6 * footprint, 1.0)
 
@@ -214,16 +238,21 @@ class PrecisionLanding:
                     continue  # outlier (bad pose from a half-visible target)
                 alpha = 0.5 if obs.height > 1.5 else 0.35
                 self.target = self.target + alpha * (new - self.target)
+            if obs.yaw_world is not None:
+                if self.target_yaw is None:
+                    self.target_yaw = obs.yaw_world
+                else:  # filter the angle on the circle
+                    d = (obs.yaw_world - self.target_yaw + math.pi) % (2 * math.pi) - math.pi
+                    self.target_yaw += 0.3 * d
             self.n_obs += 1
             self.last_seen = self.now
             # Height above the target now = measured then + what the estimate climbed since.
             self.last_h = obs.height
             self._h_ref_z = self._odom_at(f.t_capture)[2]
 
-    @staticmethod
-    def commit_radius(h: float) -> float:
+    def commit_radius(self, h: float) -> float:
         """Largest estimated error at which the blind final descent may start."""
-        return 0.10 + 0.06 * h
+        return self.p.commit_radius_m + 0.06 * h
 
     def height_above_pad(self) -> float:
         """Height above the pad: the last vision fix, carried forward by the FC's estimate."""
@@ -255,7 +284,22 @@ class PrecisionLanding:
             pts.append(pos.copy())
             if i % 2 == 1:
                 leg += 1
+        if self.p.bounds is not None:  # indoors: walls and furniture beyond the bounds
+            x0, x1, y0, y1 = self.p.bounds
+            pts = [np.array([min(max(q[0], x0), x1), min(max(q[1], y0), y1)]) for q in pts]
         return pts
+
+    def yaw_error(self) -> float | None:
+        """Heading still to turn (rad) to land as the target asks; the feet are on a square,
+        so any of four headings 90 deg apart will do."""
+        if self.land_yaw is None or self.target_yaw is None:
+            return None
+        want = self.target_yaw + self.land_yaw
+        return (want - self.v.estimate.euler[2] + math.pi / 4) % (math.pi / 2) - math.pi / 4
+
+    def _yaw_rate(self) -> float:
+        e = self.yaw_error()
+        return 0.0 if e is None else float(np.clip(self.p.yaw_kp * e, -1.0, 1.0))
 
     # ---- main loop -----------------------------------------------------------------------
     def update(self) -> None:
@@ -355,7 +399,11 @@ class PrecisionLanding:
             # Below final_h the target no longer fits the frame. Commit blind only when
             # close and not drifting: from here on nothing can correct the error.
             drift = float(np.hypot(*est.velocity[:2]))
-            if h < self.final_h and unseen > 0.5 * p.lost_hold_s and dist < 0.15 and drift < 0.15:
+            ye = self.yaw_error()
+            yaw_ok = ye is None or abs(ye) < math.radians(p.yaw_tol_deg)
+            if (h < self.final_h and unseen > 0.5 * p.lost_hold_s
+                    and dist < min(0.15, 1.5 * self.commit_radius(h))
+                    and drift < min(0.15, p.commit_drift_mps) and yaw_ok):  # fmt: skip
                 self._set(Phase.FINAL, f"target too close to see at {h:.2f} m, committing")
                 return
             if unseen > p.lost_hold_s:
@@ -363,6 +411,12 @@ class PrecisionLanding:
                     self.losses += 1
                     self._set(Phase.LOST, f"target lost at {h:.1f} m, holding")
                     self.alt_sp = min(est.altitude + 1.5, self.search_alt)
+                    # Lost below the commit height (too close, or slid off the marker):
+                    # hovering there leaves the flow sensor at the edge of its range and
+                    # the drone drifts (indoors, into the furniture). Rise to just above it
+                    # at once, then climb as usual if that does not bring the marker back.
+                    low = p.hold_above_final and h < self.final_h
+                    self._rise_alt = est.altitude + 1.5 * self.final_h - h if low else None
                 if unseen > p.lost_search_s:
                     self.retries += 1
                     if self.retries > p.max_retries:
@@ -374,13 +428,19 @@ class PrecisionLanding:
                     self.alt_sp = self.search_alt
                     self._set(Phase.SEARCH, "searching again")
                     return
-                vz = self._hold_alt(self.alt_sp) if unseen > p.lost_climb_s else 0.0
+                if unseen > p.lost_climb_s:
+                    vz = self._hold_alt(self.alt_sp)
+                elif self._rise_alt is not None:
+                    vz = self._hold_alt(self._rise_alt)
+                else:
+                    vz = 0.0
                 vxy = np.clip(self.align_kp * err, -0.5, 0.5)
-                self.cmd.send(vxy[0], vxy[1], vz)
+                self.cmd.send(vxy[0], vxy[1], vz, self._yaw_rate())
                 return
             if self.phase is Phase.LOST and seen_recently:
                 self._set(Phase.ALIGN, "target re-acquired")
-            if h < self.final_h and dist < self.commit_radius(h) and drift < 0.2:
+            if (h < self.final_h and dist < self.commit_radius(h) and drift < p.commit_drift_mps
+                    and yaw_ok):  # fmt: skip
                 self._set(Phase.FINAL, f"committing at {h:.2f} m, error {dist:.2f} m")
 
         final = self.phase is Phase.FINAL
@@ -403,13 +463,19 @@ class PrecisionLanding:
             cone = min(cone, self.commit_radius(h))
         if final:
             vz = -p.descent_final
+        elif p.hold_above_final and h < self.final_h:
+            # Not committed yet: centre here, do not drift down onto the dock. Hold the
+            # height (from the marker, while it is seen), not just zero speed: this low the
+            # rangefinder is near its minimum, the estimate misses a 0.1 m/s sink, and a
+            # drone told "vz = 0" settles onto the dock.
+            vz = float(np.clip(3.0 * (self.final_h - 0.02 - h), -0.05, 0.15))
         elif dist < cone:
             vz = -rate
         elif dist < 2 * cone and h > self.final_h:
             vz = -0.3 * rate
         else:
             vz = 0.0
-        self.cmd.send(vxy[0], vxy[1], vz)
+        self.cmd.send(vxy[0], vxy[1], vz, self._yaw_rate())
 
     # ---- results -------------------------------------------------------------------------
     def report(self) -> LandingReport:
@@ -445,9 +511,11 @@ def run_landing(
     max_time: float = 150.0,
     on_step=None,
     detector: str = "aruco",
+    target=None,
 ) -> LandingReport:
-    """Fly one complete precision landing headless. ``on_step(mission)`` runs every step."""
-    pipeline = VisionPipeline(vehicle, seed=seed, detector=detector)
+    """Fly one complete precision landing headless. ``on_step(mission)`` runs every step.
+    ``target``: a ``perception.target.Target`` (a dock's markers); None: the field's."""
+    pipeline = VisionPipeline(vehicle, seed=seed, detector=detector, target=target)
     try:
         channel = CommandChannel(vehicle, pipeline.onboard, seed=seed)
         mission = PrecisionLanding(vehicle, pipeline, channel, params, seed=seed)
