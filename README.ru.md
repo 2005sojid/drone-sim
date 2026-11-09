@@ -8,7 +8,7 @@
 компьютер — это параметры, а не жёстко заданная модель. Физика полёта вытекает из
 выбранных деталей.
 
-[English version](README.md) · [Конструктор дронов](docs/constructor.ru.md) · [Как это устроено](docs/how-it-works.ru.md) · [Точная посадка](docs/precision-landing.ru.md) · [Зрение: классика против YOLO](docs/vision.ru.md) · [Выбор железа](docs/hardware.ru.md) · [Производительность и ноутбуки](docs/performance.ru.md)
+[English version](README.md) · [Конструктор дронов](docs/constructor.ru.md) · [Как это устроено](docs/how-it-works.ru.md) · [Точная посадка](docs/precision-landing.ru.md) · [Зрение: классика против YOLO](docs/vision.ru.md) · [Выбор железа](docs/hardware.ru.md) · [Матрица железа](docs/hardware-matrix.ru.md) · [Насколько реальны числа](docs/validation.ru.md) · [Производительность и ноутбуки](docs/performance.ru.md)
 
 ![демо-полёт](docs/media/demo.gif)
 

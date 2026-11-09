@@ -16,7 +16,9 @@ Sources (docs/vision.md has the links):
 * Classic ESP32 has no ESP-DL builds; TFLM + ESP-NN person detection is 380 ms there vs
   54 ms on the S3 -> 7x the S3 [estimate for a YOLO-class model].
 * Linux boards: ArUco at VGA and yolo11n at 640 from the drone profiles' benchmarks;
-  Pi Zero 2W: ncnn yolo11n 320 inference 519 ms (Rovai), ArUco ~ Pi 3 class (~45 ms VGA).
+  Pi Zero 2W, ncnn (Rovai): YOLOv8n 320 (2.18 GFLOPs) 519 ms, YOLO11n 640 (6.55) 2748 ms,
+  i.e. 238 vs 420 ms per GFLOP (big inputs spill its cache); 318 is between them, +-35 %.
+  ArUco ~ Pi 3 class (~45 ms VGA). Checks against other boards' data: docs/validation.md.
 
 Every number marked [E] is an estimate, not a measurement: replace it with your board's.
 """
@@ -151,7 +153,7 @@ DEVICES: dict[str, Device] = {
             ram_mb=400.0,
             classical_factor=45.0 / ARUCO_VGA_ESP32_MS,  # ArUco VGA ~45 ms (Pi 3 class) [E]
             dl_framework="ncnn (CPU, 4 cores)",
-            dl_ms_per_gflop={"pico": 519.0 / 1.63, "yolo11n": 519.0 / 1.63},
+            dl_ms_per_gflop={"pico": 318.0, "yolo11n": 318.0},  # see the header
             dl_overhead_ms=20.0,  # [E] C++ pre/post-processing incl. the resize
             dl_includes_resize=True,
         ),

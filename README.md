@@ -7,7 +7,7 @@
 A hardware-agnostic quadcopter simulator: motors, propellers, battery and onboard computer
 are parameters, not assumptions. The physics follows from the parts you pick.
 
-[Русская версия](README.ru.md) · [Drone constructor](docs/constructor.md) · [How it works](docs/how-it-works.md) · [Precision landing](docs/precision-landing.md) · [Vision: classical vs YOLO](docs/vision.md) · [Choosing hardware](docs/hardware.md) · [Performance & laptops](docs/performance.md)
+[Русская версия](README.ru.md) · [Drone constructor](docs/constructor.md) · [How it works](docs/how-it-works.md) · [Precision landing](docs/precision-landing.md) · [Vision: classical vs YOLO](docs/vision.md) · [Choosing hardware](docs/hardware.md) · [Hardware matrix](docs/hardware-matrix.md) · [How real are the numbers](docs/validation.md) · [Performance & laptops](docs/performance.md)
 
 ![demo flight](docs/media/demo.gif)
 

@@ -128,6 +128,10 @@ real drones:
 | `quad450_jetson` | onboard Jetson (50 ms, 29 % load) | calm | 9/10 | 8 cm | 20 cm | 21 s |
 | `quad450_jetson` | onboard | 5 m/s | 4/10, 4 gave up | 18 cm | 36 cm | 52 s |
 
+Ten landings per row are few: the same `esp32_mini` with video to the PC, flown 50 times in
+[hardware-matrix.md](hardware-matrix.md), gives a median of 7 cm and 90 % within 11 cm in
+calm air, and 35 of 50 within 25 cm, a median of 17 cm and 90 % within 37 cm at 5 m/s.
+
 No crashes in 60 runs. "Gave up" means it could not settle over the marker within 60 s and
 landed in place, without tipping over. The error statistics are for the landings on the
 pad. What stands out:

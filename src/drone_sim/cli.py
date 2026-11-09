@@ -154,6 +154,37 @@ def cmd_land(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_matrix(args: argparse.Namespace) -> int:
+    """Many landings over hardware combinations (missions/matrix.py)."""
+    from pathlib import Path
+
+    from drone_sim.missions import matrix
+
+    out = Path(args.out)
+    cells = [c for name in args.preset.split(",") for c in matrix.preset(name.strip())]
+    if not args.summary:
+        total = len(cells) * args.runs
+        print(f"{len(cells)} combinations x {args.runs} landings = {total}, results -> {out}")
+        n = [0]
+
+        def progress(row):
+            n[0] += 1
+            if n[0] % 100 == 0:
+                print(f"  {n[0]} landings done", flush=True)
+
+        matrix.run(cells, runs=args.runs, seed0=args.seed, jobs=args.jobs, out=out, on_row=progress)
+    import csv
+
+    with out.open(newline="", encoding="utf-8") as fh:
+        rows = matrix.select(csv.DictReader(fh), cells, args.runs, args.seed)
+    order = {c: i for i, c in enumerate(cells)}
+    stats = sorted(
+        (s for s in matrix.summarize(rows) if s.cell in order), key=lambda s: order[s.cell]
+    )
+    print(matrix.format_table(stats))
+    return 0
+
+
 def cmd_info(args: argparse.Namespace) -> int:
     from drone_sim.calc import format_report
 
@@ -430,6 +461,22 @@ def build_parser() -> argparse.ArgumentParser:
     land.add_argument("-v", "--verbose", action="store_true", help="print each run's phase log")
     _world_args(land)
     land.set_defaults(func=cmd_land)
+
+    mx = sub.add_parser(
+        "matrix",
+        help="many headless landings over hardware combinations: which is the least that lands?",
+    )
+    mx.add_argument(
+        "--preset", default="micro", help="micro, local, sensors, smoke (or several: micro,local)"
+    )
+    mx.add_argument("--runs", type=int, default=50, help="landings per combination")
+    mx.add_argument("--seed", type=int, default=1000, help="first seed (the same in every cell)")
+    mx.add_argument("--jobs", type=int, default=None, help="parallel processes")
+    mx.add_argument(
+        "--out", default="results/matrix.csv", help="CSV of every landing (resumed if it exists)"
+    )
+    mx.add_argument("--summary", action="store_true", help="only summarize the CSV")
+    mx.set_defaults(func=cmd_matrix)
 
     info = sub.add_parser("info", help="thrust, hover throttle, flight time of a profile")
     info.add_argument("profiles", nargs="*", help="profile names or YAML paths (default: all)")

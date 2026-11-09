@@ -16,7 +16,7 @@ profile without new data, the tests fail.
 | `quad5_pi5_hailo` | bench test of its exact motor + prop | ≈ −4 % | high |
 | `quad450_jetson` | the motor maker's table (thrust, current) | ≈ ±1 % (rpm off ~35 %) | medium |
 | `esp32_mini` | Crazyflie thrust stand (same motors and props) | −4…0 % | medium-high |
-| your own profile with only datasheet numbers | default ESC loss, estimated Ct/Cp | ±15–20 % | low-medium |
+| your own profile with only datasheet numbers | default ESC loss, estimated Ct/Cp | ±15–20 % on thrust and current; flight time of a cheap build can be 20–70 % optimistic ([validation.md](validation.md)) | low-medium |
 
 Flight time follows hover power, so the same percentages apply to it, plus the
 uncertainty in your pack's real capacity and resistance (often 5–10 % below the label).
