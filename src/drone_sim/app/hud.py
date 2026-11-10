@@ -30,6 +30,7 @@ MODE_COLORS = {  # manual = plain, a hold = cyan (selected), the autopilot = mag
     FlightMode.ANGLE: T.text,
     FlightMode.ALT_HOLD: T.cyan,
     FlightMode.GUIDED: T.magenta,
+    FlightMode.ACRO: T.amber,  # nothing levels the drone: a warning colour
 }
 MISSION_STEPS = ("TAKEOFF", "GOTO", "SEARCH", "ALIGN", "FINAL", "LANDED")
 M = 14  # outer margin

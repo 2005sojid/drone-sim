@@ -89,6 +89,12 @@ def quat_to_euler(q: np.ndarray) -> np.ndarray:
     return np.array([roll, pitch, yaw])
 
 
+SURFACE_RAY_S = 0.02
+FURNITURE_MIN_M = 0.03
+_DOWN = np.array([0.0, 0.0, -1.0])
+_RAY_GROUPS = np.array([1, 1, 0, 1, 1, 1], np.uint8)  # not group 2: a world's drawn meshes
+
+
 class DroneSim:
     def __init__(
         self,
@@ -126,6 +132,9 @@ class DroneSim:
                 assets_xml=scene.assets_xml,
                 spawn_z=scene.spawn_z,
                 spawn_yaw_deg=scene.spawn_yaw_deg,
+                headlight=scene.headlight,
+                sky=scene.sky,
+                fill=scene.fill,
             )
             assets = scene_assets() | scene.assets
         self.model = mujoco.MjModel.from_xml_string(xml, assets)
@@ -178,6 +187,8 @@ class DroneSim:
         self._esc_cmd = np.zeros(n)
         self._esc_next = 0.0
         self._flipped_for = 0.0
+        self._surface = np.zeros(self.n)  # top of what is under each rotor (furniture)
+        self._surface_next = 0.0
         self._prev_speed = 0.0
         self._in_contact = self._touching()
         # Random processes restart from the seed: a reset run repeats a fresh one exactly.
@@ -228,7 +239,7 @@ class DroneSim:
         # Height of each rotor above the ground plane, for ground effect.
         motors_body = np.column_stack([self.airframe.motor_xy, np.zeros(self.n)])
         rotor_z = pos[2] + motors_body @ R[2, :]
-        thrust = rot.thrust(self.omega) * kt_f * ground_effect_factor(rotor_z, rot.radius)
+        thrust = rot.thrust(self.omega) * kt_f * self._ground_effect(rotor_z, pos, R)
         thrust *= self._vortex_ring(float(-v_b[2]), float(np.hypot(v_b[0], v_b[1])), dt)
         self.thrusts = thrust
         q_drag = rot.drag_torque(self.omega) * kq_f
@@ -310,6 +321,29 @@ class DroneSim:
             self.model, self.data, mujoco.mjtObj.mjOBJ_BODY, self.body_id, res, 1
         )
         return res[:3].copy()
+
+    def _ground_effect(self, rotor_z: np.ndarray, pos: np.ndarray, rot_m: np.ndarray) -> np.ndarray:
+        """Ground effect from the floor, and from a table or a sofa under a rotor. What is
+        under each rotor is looked up by a ray every 20 ms (it changes slowly). Only
+        surfaces more than 3 cm above the floor count as furniture, and only within four
+        rotor radii, where the effect is above 0.4 %: elsewhere it is the floor's alone, as
+        before (a dock board, a pad, a tree far below change nothing)."""
+        r = self.rotors.radius
+        floor = ground_effect_factor(rotor_z, r)
+        if self.time >= self._surface_next:
+            self._surface_next = self.time + SURFACE_RAY_S
+            motors = np.column_stack([self.airframe.motor_xy, np.zeros(self.n)])
+            gid = np.zeros(1, np.int32)
+            for i, m in enumerate(motors):
+                p = pos + rot_m @ m
+                dist = mujoco.mj_ray(self.model, self.data, p, _DOWN, _RAY_GROUPS, 1,
+                                     self.body_id, gid)  # fmt: skip
+                self._surface[i] = p[2] - dist if dist >= 0 else 0.0
+        above = rotor_z - self._surface
+        near = (self._surface > FURNITURE_MIN_M) & (above < 4 * r) & (above > -r)
+        if not near.any():
+            return floor
+        return np.where(near, np.maximum(floor, ground_effect_factor(above, r)), floor)
 
     def _touching(self) -> bool:
         d = self.data

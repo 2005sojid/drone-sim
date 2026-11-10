@@ -121,7 +121,9 @@ value for you.
 - **Rotor drag:** horizontal force proportional to thrust × velocity. This "blade
   flapping" drag is why a real quad drifts to a stop instead of gliding forever.
 - **Ground effect:** rotors close to the ground make more thrust
-  (Cheeseman-Bennett, capped at +30 %). You can feel the cushion when landing.
+  (Cheeseman-Bennett, capped at +30 %). You can feel the cushion when landing. Over a
+  table or a sofa too: every 20 ms a ray down from each rotor finds what is under it, and
+  a surface more than 3 cm above the floor within four rotor radii adds its own cushion.
 - **Drag uses airspeed, not ground speed.** That is how wind acts on the drone. The same
   airspeed, projected on the rotor axis, drives the inflow and vortex-ring effects above.
 
@@ -156,7 +158,9 @@ A cascade of simple loops, each faster than the one around it:
 ```
 ALT_HOLD:  altitude ─P→ climb rate ─PI→ vertical accel ─→ total thrust ─┐
 ANGLE:     throttle stick (centre = hover) ─────────────→ total thrust ─┤
+ACRO:      throttle stick = motor power (straight line) → total thrust ─┤
 sticks ─→ desired angle ─P→ desired rate ─PI→ angular accel ─→ torque ──┴→ mixer → N throttles
+ACRO:     sticks ─→ desired rate (Betaflight Actual) ─┘
 ```
 
 - **Attitude loop.** The error between the current and desired orientation is computed
@@ -191,8 +195,28 @@ sticks ─→ desired angle ─P→ desired rate ─PI→ angular accel ─→ t
   drone landing with sideways speed or in wind trips over its legs. After 0.7 s it counts
   as landed and auto-land or `GUIDED` disarms. Tilting past 35° on the ground disarms at
   once.
-- **Arming checks.** Not crashed, roughly level, throttle low in `ANGLE`, not rebooting
-  after a brownout.
+- **Arming checks.** Not crashed, roughly level, throttle low in `ANGLE` and `ACRO`, not
+  rebooting after a brownout, and (with the radio modelled) a signal with no failsafe
+  pending.
+- **`ACRO`** needs only the gyro. The sticks are the rate setpoint, by Betaflight's
+  `applyActualRates`: `rate = s·centre + (max − centre)·|s|·(s⁵·expo + s·(1 − expo))`,
+  with Betaflight's defaults centre 70 °/s, max 670 °/s, expo 0, per axis in
+  `fc.acro_rates`; capped at 1998 °/s as Betaflight does. The throttle stick is the motors'
+  power, a straight line from idle to full (Betaflight's default throttle curve), with no
+  angle boost. Airmode turns on once the throttle has been above 25 % (Betaflight's
+  `airmode_start_throttle_percent`); from then on the mixer keeps full control at zero
+  throttle, so the drone can be flipped and caught. It latches in `ANGLE` too, and on a
+  switch to `ACRO` in the air, as Betaflight's does in every mode. Below it the drone
+  still counts as flying: a switch to `ALT_HOLD` or a landing catches it.
+- **Model error and hover learning.** By default the FC's model of the drone (mass,
+  inertia, thrust per rpm²) is the profile's, which the physics also uses: exact. With
+  `--fc-model-error F` (or `Vehicle(model_error=...)`) each is off by up to F. The
+  integrators carry the difference, and, as ArduPilot's `MOT_HOVER_LEARN`, the FC learns
+  its hover thrust: a 10 s time constant, only in a level hover (|vz| < 0.6 m/s, within 5°)
+  under automatic throttle, kept across a reset. With mass and thrust 15 % off each way
+  (x1.35 or x0.74 on the hover thrust) and inertia 30 %, every profile still holds its
+  height and levels out on the first flight; the 450 once tipped over on its first
+  touchdown, and every second flight landed (`tests/test_model_error.py`).
 - **Spool-up.** When the motors first leave idle, their output ramps to full authority
   over `fc.spool_up_s` (0.5 s, like ArduPilot's `MOT_SPOOL_TIME`). Without it a takeoff is
   a current punch that sags the pack far more than a real one does.
@@ -202,6 +226,14 @@ sticks ─→ desired angle ─P→ desired rate ─PI→ angular accel ─→ t
   arriving for 0.5 s, the drone stops and holds its altitude (the PX4 / ArduPilot
   failsafe). Switching between `ALT_HOLD` and `GUIDED` keeps the climb-rate integrator,
   so the drone does not sag when a companion computer takes over.
+- **The pilot's radio** ([`rc_link.py`](../src/drone_sim/rc_link.py)), in `drone-sim fly`.
+  Packets at 130 Hz arrive 15 ms after the sticks moved on average (a FlySky FS-i6S
+  measured by Hackaday, 2018: a rough figure), lost ones in bursts. When they stop, the
+  Betaflight 4.5 failsafe: no valid packet for 100 ms is a loss, the last sticks are held
+  300 ms more, then the sticks centre and the throttle goes to zero, and 1.5 s after the
+  last packet the motors stop (DROP). Arming again needs 0.5 s of signal. A receiver set
+  to `hold` (an FS-iA6B with no failsafe set) repeats its last packet and the FC never
+  knows. In `GUIDED` the radio does not matter.
 
 The FC flies on its **estimate** of the state, never on the truth (next section).
 

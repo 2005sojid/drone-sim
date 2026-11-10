@@ -32,6 +32,8 @@ _MJ_TO_CV = np.diag([1.0, -1.0, -1.0])
 SENSOR_SHADOW = 4096
 SENSOR_SHADOW_RANGE_M = 6.0  # the camera never sees further than ~6 m around the drone
 SENSOR_SAMPLES = 4
+AE_TARGET = 0.45  # mean brightness auto exposure aims for (~18 % grey after gamma)
+AE_SPEED = 0.5  # share of the way to the right exposure it moves each frame
 
 
 def open_renderer(
@@ -89,6 +91,8 @@ class Frame:
     altitude: float  # estimated altitude at capture
     blur_px: float = 0.0
     meta: dict = field(default_factory=dict)
+    exposure_ms: float = 0.0  # what the exposure actually was (auto exposure)
+    gain: float = 1.0
 
     @property
     def pixels(self) -> int:
@@ -170,6 +174,7 @@ class CameraSensor:
         self.cam_to_body = r_wb.T @ r_wc @ _MJ_TO_CV
         self.cam_pos_body = r_wb.T @ (data.cam_xpos[self.cam_id] - data.xpos[body_id])
         self._noise_bank: np.ndarray | None = None
+        self._ae: float | None = None  # auto exposure: brightness factor it has settled on
 
     def close(self) -> None:
         close_renderer(self.renderer)
@@ -191,8 +196,25 @@ class CameraSensor:
         maps = ((map_x + mx).astype(np.float32), (map_y + my).astype(np.float32))
         return maps, (mx, my)
 
-    def _blur(self, img: np.ndarray, truth: DroneState) -> tuple[np.ndarray, float]:
-        exposure = self.cfg.exposure_ms / 1000.0
+    def _auto_exposure(self, img: np.ndarray) -> tuple[np.ndarray, float, float]:
+        """Brighten or darken the render as the camera's auto exposure would: exposure
+        first (up to ``max_exposure_ms``), then analog gain (up to ``max_gain``). It settles
+        over a few frames, like a real one, and a scene too dark for both stays dark."""
+        cfg = self.cfg
+        mean = max(float(img[::4, ::4].mean()) / 255.0, 1.0 / 255.0)
+        want = AE_TARGET / mean
+        self._ae = want if self._ae is None else self._ae * (want / self._ae) ** AE_SPEED
+        exposure = min(max(cfg.exposure_ms * self._ae, 0.05), cfg.max_exposure_ms)
+        gain = min(max(cfg.exposure_ms * self._ae / exposure, 1.0), cfg.max_gain)
+        k = exposure / cfg.exposure_ms * gain
+        if abs(k - 1.0) > 0.01:
+            img = np.clip(img.astype(np.float32) * k, 0, 255).astype(np.uint8)
+        return img, exposure, gain
+
+    def _blur(
+        self, img: np.ndarray, truth: DroneState, exposure_ms: float | None = None
+    ) -> tuple[np.ndarray, float]:
+        exposure = (self.cfg.exposure_ms if exposure_ms is None else exposure_ms) / 1000.0
         f = self.K[0, 0]
         w_cv = self.cam_to_body.T @ truth.angular_velocity
         v_cv = self.cam_to_body.T @ truth.velocity_body
@@ -213,7 +235,7 @@ class CameraSensor:
         kernel /= max(kernel.sum(), 1e-6)
         return cv2.filter2D(img, -1, kernel), length
 
-    def _add_noise(self, img: np.ndarray) -> np.ndarray:
+    def _add_noise(self, img: np.ndarray, gain: float = 1.0) -> np.ndarray:
         # Drawing ~1 M normal samples per frame is slow; a bank of pre-drawn noise fields
         # (twice the image height, read at a random row offset) is statistically the same
         # for a detector. Integer noise: the sensor's output is quantised anyway.
@@ -224,7 +246,9 @@ class CameraSensor:
             self._noise_bank = np.rint(noise).astype(np.int16)
         k, off = int(self.rng.integers(len(self._noise_bank))), int(self.rng.integers(h))
         out = img.astype(np.int16)
-        out += self._noise_bank[k, off : off + h]
+        noise = self._noise_bank[k, off : off + h]
+        # Gain amplifies the read noise with the signal.
+        out += noise if gain == 1.0 else np.rint(noise * gain).astype(np.int16)
         np.clip(out, 0, 255, out=out)
         return out.astype(np.uint8)
 
@@ -236,11 +260,14 @@ class CameraSensor:
         finally:
             self.model.cam_fovy[self.cam_id] = fovy
         img = self.renderer.render()
-        img, blur = self._blur(img, truth)
+        exposure, gain = self.cfg.exposure_ms, 1.0
+        if self.cfg.auto_exposure:
+            img, exposure, gain = self._auto_exposure(img)
+        img, blur = self._blur(img, truth, exposure)
         if self._maps is not None:
             img = cv2.remap(img, self._maps[0], self._maps[1], cv2.INTER_LINEAR)
         if self.cfg.noise_std > 0:
-            img = self._add_noise(img)
+            img = self._add_noise(img, gain)
         self.seq += 1
         return Frame(
             image=img,
@@ -254,4 +281,6 @@ class CameraSensor:
             position=estimate.position.copy(),
             altitude=estimate.altitude,
             blur_px=blur,
+            exposure_ms=exposure,
+            gain=gain,
         )

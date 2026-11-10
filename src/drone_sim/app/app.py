@@ -7,18 +7,20 @@ import sys
 import time
 import warnings
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 
-from drone_sim.fc.controller import FlightMode, Sticks
+from drone_sim.fc.controller import FlightMode, ModelError, Sticks
 from drone_sim.input.base import Command, FlightContext, InputSource
 from drone_sim.physics.wind import WindConfig
+from drone_sim.rc_link import RcLinkConfig
 from drone_sim.vehicle import Vehicle
 
 MISSIONS = ("precision-landing",)
 TAKEOVER = 0.3  # stick deflection that hands control back to the pilot
+RC_OUTAGE_S = 2.0  # the F key: the radio goes quiet this long (failsafe practice)
 
 
 @dataclass
@@ -45,6 +47,12 @@ class AppOptions:
     mission: str | None = None  # start this autonomous mission right away
     detector: str = "aruco"  # what the precision-landing mission looks for, and with what
     exit_when_done: bool = False  # close the window once the mission has finished
+    world: str | None = None  # fly in a world (worlds/catalog.py) instead of the field
+    light: str | None = None  # its light
+    # The pilot's radio between the sticks and the flight controller: delay, losses,
+    # failsafe. None: sticks arrive instantly and never fail.
+    rc_link: RcLinkConfig | None = field(default_factory=RcLinkConfig)
+    model_error: ModelError | None = None  # the flight controller's idea of the drone is off
 
 
 class FlightApp:
@@ -78,12 +86,28 @@ class FlightApp:
         pygame.display.set_caption(f"drone-sim - {name}")
         self.clock = pygame.time.Clock()
 
+        profile, scene = opts.profile, None
+        if opts.world:
+            import dataclasses
+
+            from drone_sim.config import load_profile
+            from drone_sim.worlds import catalog
+
+            place = catalog.place(opts.world, opts.light, opts.seed)
+            cfg = load_profile(profile) if isinstance(profile, str) else profile
+            profile = place.with_camera(cfg)
+            x0, x1, y0, y1 = place.bounds
+            scene = dataclasses.replace(place.scene_parts(),
+                                        spawn_xy=((x0 + x1) / 2, (y0 + y1) / 2))  # fmt: skip
         self.vehicle = Vehicle(
-            opts.profile,
+            profile,
             wind=opts.wind,
             sensors=opts.sensors,
             seed=opts.seed,
             ambient_c=opts.ambient_c,
+            scene=scene,
+            rc_link=opts.rc_link,
+            model_error=opts.model_error,
         )
         self.vehicle.fc.mode = opts.mode
         self.keyboard = KeyboardInput()
@@ -196,6 +220,14 @@ class FlightApp:
             v.set_mode(FlightMode.ANGLE)
         elif cmd is Command.MODE_ALT_HOLD:
             v.set_mode(FlightMode.ALT_HOLD)
+        elif cmd is Command.MODE_ACRO:
+            v.set_mode(FlightMode.ACRO)
+        elif cmd is Command.RC_OUTAGE:
+            if v.rc is None:
+                v.fc.say("no radio modelled (--no-rc-link)")
+            else:
+                v.rc.outage(v.state.time, RC_OUTAGE_S)
+                v.fc.say(f"radio test: no signal for {RC_OUTAGE_S:.0f} s")
         elif cmd is Command.MISSION:
             if self.mission is not None and not self.mission.done:
                 self._stop_mission("stopped by pilot")
@@ -293,7 +325,12 @@ class FlightApp:
     # ---- frame -------------------------------------------------------------------------
     def _context(self) -> FlightContext:
         fc = self.vehicle.fc
-        return FlightContext(mode=fc.mode, armed=fc.armed, airborne=fc.armed and not fc.landed)
+        hover = 0.5
+        if fc.mode is FlightMode.ACRO:
+            hover = fc.hover_stick(self.vehicle.state.battery_voltage)
+        return FlightContext(
+            mode=fc.mode, armed=fc.armed, airborne=fc.armed and not fc.landed, hover_throttle=hover
+        )
 
     def _handle_events(self) -> None:
         pg = self.pg

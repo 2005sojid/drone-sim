@@ -1,3 +1,4 @@
+import mujoco
 import numpy as np
 import pytest
 
@@ -104,3 +105,66 @@ def test_mixer_respects_limits_under_saturation(cfg):
     assert np.all(u <= 1.0) and np.all(u >= cfg.fc.idle_throttle)
     assert np.all(info["thrusts"] <= f_max + 1e-9)
     assert info["rp_scale"] < 1.0
+
+
+def _table_sim(cfg, extra=""):
+    """A 1 x 1 m table, its top 0.75 m up, at the origin; the drone spawns 2 m away."""
+    from drone_sim.physics.room import SceneParts
+    from drone_sim.physics.scene import GRASS_TEXTURE
+    from drone_sim.physics.world import DroneSim
+
+    xml = '<geom type="box" pos="0 0 0.375" size="0.5 0.5 0.375" rgba="0.5 0.4 0.3 1"/>' + extra
+    scene = SceneParts(xml, {}, "", GRASS_TEXTURE, 1.0, (0, 0, -1), 0.5, 0.3, spawn_xy=(2, 0))
+    return DroneSim(cfg, scene=scene)
+
+
+def _factor(sim, x, z):
+    """Ground effect on each rotor, the drone level at (x, 0, z)."""
+    sim._surface_next = 0.0  # look again
+    rotor_z = np.full(sim.n, z)
+    return sim._ground_effect(rotor_z, np.array([x, 0.0, z]), np.eye(3))
+
+
+def test_a_table_under_the_rotors_gives_ground_effect(cfg):
+    sim = _table_sim(cfg)
+    r = sim.rotors.radius
+    over_table = _factor(sim, 0.0, 0.75 + r)
+    assert over_table == pytest.approx(ground_effect_factor(np.array(r), r))
+    assert over_table.min() > 1.05
+    # Beside the table at the same height: the floor's alone, as before.
+    beside = _factor(sim, 2.0, 0.75 + r)
+    assert np.array_equal(beside, ground_effect_factor(np.full(sim.n, 0.75 + r), r))
+    # High over the table: nothing.
+    assert np.array_equal(_factor(sim, 0.0, 1.5), ground_effect_factor(np.full(sim.n, 1.5), r))
+
+
+def test_drawn_meshes_and_thin_boards_change_nothing(cfg):
+    # A world's drawn mesh (group 2) does not count, its collision boxes do; a 6 mm dock
+    # board is below the furniture threshold, the floor's effect covers it.
+    drawn = '<geom type="box" pos="3 0 0.4" size="0.5 0.5 0.4" group="2" contype="0"/>'
+    board = '<geom type="box" pos="5 0 0.003" size="0.3 0.3 0.003"/>'
+    sim = _table_sim(cfg, drawn + board)
+    r = sim.rotors.radius
+    for x, z in ((3.0, 0.8 + r), (5.0, 0.006 + r)):
+        assert np.array_equal(_factor(sim, x, z), ground_effect_factor(np.full(sim.n, z), r))
+
+
+def test_a_hover_over_a_table_needs_less_throttle(cfg):
+    """The whole step: at the same throttle a drone just above a table gets more lift."""
+    sim = _table_sim(cfg)
+    r = sim.rotors.radius
+    above = max(1.2 * r, sim.airframe.rest_height + 0.01)  # the legs clear the top
+    lifts, heights = [], []
+    for x in (0.0, 2.0):
+        sim.reset()
+        sim.data.qpos[:3] = (x, 0.0, 0.75 + above)
+        mujoco.mj_forward(sim.model, sim.data)
+        for _ in range(20):  # 40 ms: it barely moves
+            sim.step(np.full(sim.n, 0.5))
+        lifts.append(sim.thrusts.sum())
+        heights.append(float(sim.data.qpos[2]))
+    # ...but the effect is steep that low: compare at where it is now.
+    ge = ground_effect_factor
+    expected = float(ge(np.array(heights[0] - 0.75), r) / ge(np.array(heights[1]), r))
+    assert expected > 1.02
+    assert lifts[0] / lifts[1] == pytest.approx(expected, rel=0.01)

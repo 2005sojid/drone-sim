@@ -15,6 +15,11 @@ ALT_HOLD  like ANGLE, but the throttle stick sets climb/descent speed and the dr
           holds its height when the stick is centred. Easiest mode for a beginner.
 GUIDED    a companion computer sends velocity setpoints (like PX4 OFFBOARD or ArduPilot
           GUIDED). If they stop arriving for 0.5 s the drone holds still.
+ACRO      the sticks set rotation rates (Betaflight "Actual" rates, its defaults: 70 deg/s
+          at centre, 670 deg/s at full stick), nothing levels the drone, the throttle stick
+          commands the motors directly (as Betaflight: hover is wherever it is for this drone
+          and this battery charge). Airmode: once the throttle has been above 25 % the
+          drone keeps control at zero throttle too. Needs only the gyro.
 
 Gains are derived from the airframe (motor time constant), so any reasonable profile flies
 without hand tuning. A real flight controller would need tuning; the derived values are a
@@ -25,7 +30,7 @@ from __future__ import annotations
 
 import math
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 
 import numpy as np
@@ -41,15 +46,24 @@ THROTTLE_DEADBAND = 0.10  # around centre stick in ALT_HOLD
 
 
 SPOOL_IDLE_DEBOUNCE_S = 0.4  # ground idle this long before the next takeoff spools up again
+# Hover thrust learning, as ArduPilot's MOT_HOVER_LEARN (AP_MotorsMulticopter): a 10 s time
+# constant, only in a level hover (|vz| < 0.6 m/s, roll and pitch within 5 deg) under
+# automatic throttle. Kept across a reset, as its "learn and save".
+HOVER_LEARN_TC_S = 10.0
 
 
 class FlightMode(StrEnum):
     ANGLE = "ANGLE"
     ALT_HOLD = "ALT_HOLD"
     GUIDED = "GUIDED"
+    ACRO = "ACRO"
 
 
-PILOT_MODES = (FlightMode.ANGLE, FlightMode.ALT_HOLD)
+PILOT_MODES = (FlightMode.ANGLE, FlightMode.ALT_HOLD, FlightMode.ACRO)
+# Modes whose throttle stick sets the motors' power directly (no climb-rate loop).
+DIRECT_THROTTLE_MODES = (FlightMode.ANGLE, FlightMode.ACRO)
+AIRMODE_START = 0.25  # Betaflight airmode_start_throttle_percent
+RATE_LIMIT_DPS = 1998.0  # Betaflight's cap on a rate setpoint
 GUIDED_TIMEOUT_S = 0.5
 TIP_OVER = "tipping over on touchdown"
 V_STILL = 0.1  # m/s: below this the landing detector calls the drone "not moving vertically"
@@ -82,6 +96,35 @@ class Sticks:
     def clamped(self) -> Sticks:
         c = lambda v: max(-1.0, min(1.0, float(v)))  # noqa: E731
         return Sticks(c(self.roll), c(self.pitch), c(self.yaw), max(0.0, min(1.0, self.throttle)))
+
+
+def actual_rate(stick: float, center_dps: float, max_dps: float, expo: float) -> float:
+    """Betaflight "Actual" rates (applyActualRates in its rc.c): deg/s for a stick -1..1."""
+    a = abs(stick)
+    e = a * (stick**5 * expo + stick * (1.0 - expo))
+    return stick * center_dps + max(0.0, max_dps - center_dps) * e
+
+
+@dataclass(frozen=True)
+class ModelError:
+    """How far the flight controller's idea of the drone is off, as fractions: +0.2 = it
+    thinks the drone is 20 % heavier (or stiffer to turn, or its props 20 % stronger) than
+    it is. A real one is never exact: a heavier battery, a bent prop, a guessed inertia."""
+
+    mass: float = 0.0
+    inertia: float = 0.0
+    thrust: float = 0.0
+
+    @classmethod
+    def random(cls, size: float, seed: int) -> ModelError:
+        """Each error drawn uniformly in [-size, size]."""
+        rng = np.random.default_rng(seed + 57)
+        m, i, t = rng.uniform(-size, size, 3)
+        return cls(float(m), float(i), float(t))
+
+    def __post_init__(self) -> None:
+        if min(self.mass, self.inertia, self.thrust) <= -0.9:
+            raise ValueError("a model error must stay above -90 %")
 
 
 @dataclass
@@ -161,17 +204,30 @@ def quat_from_euler(roll: float, pitch: float, yaw: float) -> np.ndarray:
 
 
 class FlightController:
-    def __init__(self, cfg: DroneConfig, airframe: Airframe | None = None) -> None:
+    def __init__(
+        self,
+        cfg: DroneConfig,
+        airframe: Airframe | None = None,
+        model_error: ModelError | None = None,
+    ) -> None:
         self.cfg = cfg
         self.limits = cfg.fc
-        # The FC's internal model of the drone. Here it is the exact physics model; on real
-        # hardware it would come from the profile + tuning, which is close but not exact.
+        # The FC's internal model of the drone: the profile's, which the physics also uses,
+        # unless ``model_error`` puts it off (on real hardware it is never exact).
+        e = model_error or ModelError()
+        self.model_error = e
         self.airframe = airframe or Airframe.from_config(cfg)
         self.rotors = RotorModel.from_config(cfg)
+        if e.thrust:
+            self.rotors = replace(self.rotors, kt=self.rotors.kt * (1.0 + e.thrust))
         self.mixer = Mixer(self.airframe, self.rotors, cfg.fc.idle_throttle)
         self.gains = Gains.derive(cfg)
-        self.mass = self.airframe.mass
-        self.inertia = self.airframe.inertia
+        self.mass = self.airframe.mass * (1.0 + e.mass)
+        self.inertia = self.airframe.inertia * (1.0 + e.inertia)
+        # Learned: real hover thrust / the model's. An exact model has nothing to learn, so
+        # it learns only when the model is off (old results stay as they were).
+        self.learn_hover = model_error is not None
+        self.hover_scale = 1.0
         self.messages: deque[tuple[float, str]] = deque(maxlen=8)
         s = cfg.sensors
         has_altitude = s.baro or s.rangefinder_max_m > 0
@@ -180,6 +236,7 @@ class FlightController:
             self.available_modes += (FlightMode.ALT_HOLD,)
             if s.velocity_source != "none":
                 self.available_modes += (FlightMode.GUIDED,)
+        self.available_modes += (FlightMode.ACRO,)  # the gyro is enough
         self.mode = FlightMode.ALT_HOLD if has_altitude else FlightMode.ANGLE
         self.reset()
 
@@ -216,6 +273,8 @@ class FlightController:
         self._landed_timer = 0.0
         self._descend_t = 0.0
         self.ground_contact = False
+        self.airmode = False  # on once the throttle has been raised (see AIRMODE_START)
+        self._quiet_t = 0.0  # ACRO: how long the throttle has been down and the drone still
         self.disarm_reason = ""
         self._disarm_timer = 0.0
         self._now = 0.0
@@ -225,8 +284,13 @@ class FlightController:
         self.messages.append((self._now, text))
 
     @property
+    def hover_mass(self) -> float:
+        """The mass as far as thrust goes: the model's, times what hovering has taught."""
+        return self.mass * self.hover_scale
+
+    @property
     def weight(self) -> float:
-        return self.mass * G
+        return self.hover_mass * G
 
     # ---- pilot commands ----------------------------------------------------------------
     def arm(self, state: DroneState, sticks: Sticks) -> bool:
@@ -242,10 +306,12 @@ class FlightController:
         if tilt > 30:
             self.say("cannot arm: not level")
             return False
-        if self.mode is FlightMode.ANGLE and sticks.throttle > 0.1:
+        if self.mode in DIRECT_THROTTLE_MODES and sticks.throttle > 0.1:
             self.say("cannot arm: throttle not low")
             return False
         self.armed = True
+        self.airmode = False
+        self._quiet_t = 0.0
         self.spool_start = None
         self.landed = True
         self.auto = None
@@ -287,11 +353,16 @@ class FlightController:
                 # command (setpoint 0, so error = -vz) gives the thrust we have now.
                 # Between ALT_HOLD and GUIDED the loop is the same: keep its integrator.
                 tilt = max(state.rotation[2, 2], 0.6)
-                accel = self.collective * tilt / self.mass - G
+                accel = self.collective * tilt / self.hover_mass - G
                 err = -float(state.velocity[2])
                 self.vz_i = (accel - self.gains.vz_kp * err) / self.gains.vz_ki
-        if mode is FlightMode.ANGLE:
+        if mode in DIRECT_THROTTLE_MODES:
             self.auto = None
+        if mode is FlightMode.ACRO and self.armed and not self.landed:
+            # Already flying: the throttle was up a moment ago in whatever mode, which is
+            # when Betaflight's airmode latches. Without it a zero-throttle switch would
+            # drop the drone with no attitude control.
+            self.airmode = True
         self.mode = mode
         self.say(f"mode {mode.value}")
 
@@ -345,7 +416,16 @@ class FlightController:
         max_collective = n * f_max
 
         roll_sp, pitch_sp, yaw_rate_sp = self._stick_attitude(sticks)
-        if self.mode is FlightMode.ANGLE:
+        rates = None
+        raised = self.mode in DIRECT_THROTTLE_MODES and sticks.throttle > AIRMODE_START
+        if raised and not self.airmode:  # Betaflight latches it in every mode, once armed
+            self.airmode = True
+            if self.mode is FlightMode.ACRO:
+                self.say("airmode on")
+        if self.mode is FlightMode.ACRO:
+            collective, spool = self._acro_throttle(state, sticks, voltage, dt)
+            rates = self._stick_rates(sticks)
+        elif self.mode is FlightMode.ANGLE:
             collective, spool = self._angle_throttle(state, sticks, max_collective, dt)
         elif self.mode is FlightMode.ALT_HOLD:
             collective, spool = self._alt_hold(state, sticks, max_collective, dt)
@@ -379,14 +459,17 @@ class FlightController:
             self.spool_start = state.time
         ramp = self.cfg.fc.spool_up_s
         spooling = ramp > 0 and state.time - self.spool_start < ramp
-        torque, rate_sp = self._attitude(
-            state,
-            roll_sp,
-            pitch_sp,
-            yaw_rate_sp,
-            dt,
-            integrate=collective > 0.4 * self.weight and not spooling,
-        )
+        if rates is not None:  # ACRO: the sticks are the rate setpoint, nothing levels
+            torque, rate_sp = self._rate_loop(state, rates, dt, integrate=not spooling)
+        else:
+            torque, rate_sp = self._attitude(
+                state,
+                roll_sp,
+                pitch_sp,
+                yaw_rate_sp,
+                dt,
+                integrate=collective > 0.4 * self.weight and not spooling,
+            )
         throttle, info = self.mixer.mix(collective, torque, voltage)
         if spooling:
             idle = self.limits.idle_throttle
@@ -398,8 +481,8 @@ class FlightController:
             "rp_scale": info["rp_scale"],
             "yaw_scale": info["yaw_scale"],
             "spool": False,
-            "vz_setpoint": self.vz_setpoint if self.mode is not FlightMode.ANGLE else None,
-            "tilt_sp": (roll_sp, pitch_sp),
+            "vz_setpoint": None if self.mode in DIRECT_THROTTLE_MODES else self.vz_setpoint,
+            "tilt_sp": None if rates is not None else (roll_sp, pitch_sp),
         }
         return throttle
 
@@ -421,6 +504,48 @@ class FlightController:
         self._disarm_timer = 0.0
         self.landed = False
         return collective, False
+
+    def motor_command(self, stick: float) -> float:
+        """ACRO throttle: Betaflight's defaults (thr_mid 50, thr_expo 0) are a straight
+        line from idle at the bottom to full power at the top."""
+        idle = self.limits.idle_throttle
+        return idle + (1.0 - idle) * stick
+
+    def hover_stick(self, voltage: float) -> float:
+        """Where the throttle stick hovers this drone in ACRO, at this battery voltage."""
+        f = self.weight * self.mixer.share  # each motor's share of the weight
+        u = float(np.max(self.rotors.throttle_for_thrust(f, voltage)))
+        idle = self.limits.idle_throttle
+        return min(max((u - idle) / (1.0 - idle), 0.0), 1.0)
+
+    def _acro_throttle(self, state, sticks, voltage, dt):
+        """The same power to every motor; the mixer then adds the torques. No angle boost."""
+        # "Landed" (for a switch to ALT_HOLD, the HUD, the flight timer): throttle down
+        # and the drone still for half a second. A falling drone is never still that long,
+        # and any throttle off the bottom means flying, as in ANGLE.
+        low = sticks.throttle < 0.05
+        quiet = abs(state.velocity[2]) < 0.15 and np.linalg.norm(state.angular_velocity) < 0.5
+        self._quiet_t = self._quiet_t + dt if low and quiet else 0.0
+        if not low or not quiet:
+            self.landed = False
+        elif self._quiet_t > 0.5:
+            self.landed = True
+        if not self.airmode and low:
+            return 0.0, True  # on the ground at idle, the same as ANGLE
+        u = self.motor_command(sticks.throttle)
+        omega = self.rotors.steady_omega(np.full(self.airframe.motor_count, u), voltage)
+        return float(np.sum(self.rotors.thrust(omega))), False
+
+    def _stick_rates(self, sticks: Sticks) -> np.ndarray:
+        """Body rates (rad/s) from the sticks: roll right, pitch nose down, yaw right."""
+        lim = self.limits
+        out = []
+        for stick, (center, top, expo) in zip(
+            (sticks.roll, sticks.pitch, -sticks.yaw), lim.acro_rates, strict=True
+        ):
+            dps = clamp(actual_rate(stick, center, top, expo), -RATE_LIMIT_DPS, RATE_LIMIT_DPS)
+            out.append(math.radians(dps))
+        return np.array(out)
 
     def _alt_hold(self, state, sticks, max_collective, dt):
         lim, g = self.limits, self.gains
@@ -465,7 +590,7 @@ class FlightController:
         self.vz_i = clamp(float(self.vz_i + err * dt), -4.0 / g.vz_ki, 4.0 / g.vz_ki)
         accel = g.vz_kp * err + g.vz_ki * self.vz_i
         tilt = max(state.rotation[2, 2], 0.6)
-        collective = clamp(float(self.mass * (G + accel) / tilt), 0.0, max_collective)
+        collective = clamp(float(self.hover_mass * (G + accel) / tilt), 0.0, max_collective)
 
         # Landing detector (like PX4's / ArduPilot's). "Blocked": a clear descent has been
         # commanded for a while, but we are not moving and the thrust is already below
@@ -474,7 +599,7 @@ class FlightController:
         # air would look blocked. "Idle": we barely need any thrust to stay put. With a
         # rangefinder, nothing counts above 1 m (PX4 does the same). The timer leaks
         # instead of resetting, so bounces and sensor noise do not restart it.
-        need = self.mass * (G + accel)
+        need = self.hover_mass * (G + accel)
         self._descend_t = self._descend_t + dt if vz_sp < -2 * V_STILL else 0.0
         near_ground = not (self.cfg.sensors.rangefinder_max_m > 0 and state.altitude > 1.0)
         still = abs(vz) < V_STILL
@@ -509,7 +634,17 @@ class FlightController:
                 self.disarm("landed")
             return 0.0, True
         self.vz_setpoint = vz_sp
+        if self.learn_hover and not self.ground_contact:
+            self._learn_hover(state, vz_sp, collective, dt)
         return collective, False
+
+    def _learn_hover(self, state, vz_sp, collective, dt) -> None:
+        roll, pitch = state.euler[:2]
+        level = max(abs(roll), abs(pitch)) < math.radians(5)
+        if abs(vz_sp) < 0.2 and abs(state.velocity[2]) < 0.6 and level and collective > 0:
+            seen = collective * state.rotation[2, 2] / (self.mass * G)
+            a = dt / (dt + HOVER_LEARN_TC_S)
+            self.hover_scale = clamp(self.hover_scale + a * (seen - self.hover_scale), 0.5, 2.0)
 
     def _stick_attitude(self, sticks: Sticks) -> tuple[float, float, float]:
         lim = self.limits
@@ -564,7 +699,10 @@ class FlightController:
         rate_sp = g.angle_kp * 2.0 * q_err[1:]
         rate_sp[:2] = clip(rate_sp[:2], -g.max_rate, g.max_rate)
         rate_sp[2] += yaw_rate_sp
+        return self._rate_loop(state, rate_sp, dt, integrate)
 
+    def _rate_loop(self, state, rate_sp, dt, integrate: bool):
+        g = self.gains
         omega = state.angular_velocity
         err = rate_sp - omega
         if integrate:

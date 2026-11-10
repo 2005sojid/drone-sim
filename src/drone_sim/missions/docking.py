@@ -141,11 +141,17 @@ def fly_docking(
     (dx, dy, dyaw), (sx, sy, syaw) = layout(room, d, seed)
 
     files, axml = dock_assets(d)
+    # A world (worlds/catalog.Place) builds its own scene, in its own light, and the
+    # camera's auto exposure follows that light; a drawn room is lit as it always was.
+    build = getattr(room, "scene_parts", None) or (lambda *a: room_scene(room, *a))
     scene = dataclasses.replace(
-        room_scene(room, dock_xml(d, dx, dy, dyaw), files, axml),
+        build(dock_xml(d, dx, dy, dyaw), files, axml),
         spawn_xy=(sx, sy),
         spawn_yaw_deg=syaw,
     )
+    if hasattr(room, "with_camera"):
+        cfg = room.with_camera(cfg)
+        sun = room.rangefinder_sun if sun == "none" else sun
     cfg = with_surface_sensors(cfg, room, sun)
     wind = WindConfig(
         speed_mps=draft_mps,
@@ -228,6 +234,8 @@ class Case:
     foot_travel_m: float = FOOT_TRAVEL_M
     hint_error_m: float | None = None
     room_file: str = ""  # a real room (physics/room.py load_room) instead of a drawn one
+    world: str = ""  # a world (worlds/catalog.py) instead: a house, an apartment, a yard
+    light: str = ""  # its light (worlds/catalog.py: day, evening, night; noon, ...)
     rangefinder_max_m: float | None = None  # another ToF (VL53L0X: ~1.2 m indoors)
 
 
@@ -285,13 +293,21 @@ def check_case(case: Case) -> None:
         raise ValueError(f"sun {case.sun!r}: choose from {', '.join(SUN)}")
     if case.room_file:
         load_room(case.room_file)
+    if case.world:
+        from drone_sim.worlds import catalog
+
+        catalog.place(case.world, case.light or None)  # its name, light, and the download
     dock_for(case_config(case), case.dock)  # the dock name and the airframe
 
 
 def fly_case(case: Case, seed: int) -> dict:
     from drone_sim.physics.room import SURFACES, load_room, yard
 
-    if case.room_file:
+    if case.world:
+        from drone_sim.worlds import catalog
+
+        room = catalog.place(case.world, case.light or None, seed)
+    elif case.room_file:
         room = dataclasses.replace(load_room(case.room_file), seed=seed)
     elif SURFACES[case.surface].outdoor:
         room = yard(case.surface, seed=seed)

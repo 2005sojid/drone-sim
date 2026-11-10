@@ -1,0 +1,19 @@
+# FlySky FS-i6 through its FS-iA6B receiver and the ESP32-S3 USB dongle
+# (firmware/ibus_usb_dongle). The dongle's axes 0-7 are channels 1-8.
+# Use: drone-sim fly --input rc --rc-map configs/rc_fsi6_dongle.yaml
+#
+# On the FS-i6 (Setup > Aux. channels): Channel 5 = SwA (arm), Channel 6 = SwC (3 positions,
+# the mode). Then run `drone-sim joystick`: push each stick and flick each switch; if a
+# stick moves the wrong way in the simulator, add it to `invert`.
+# The radio's own delay is real here, so fly with --no-rc-link (no second, simulated one).
+
+roll: 0       # CH1 aileron
+pitch: 1      # CH2 elevator
+throttle: 2   # CH3
+yaw: 3        # CH4 rudder
+arm: 4        # CH5: SwA, down = disarmed
+mode: 5       # CH6: SwC
+modes: [ANGLE, ALT_HOLD, ACRO]   # CH6 at its low / middle / high end (which way SwC
+                                 # gives low: see `drone-sim joystick`)
+invert: []    # e.g. [pitch] if forward stick flies backwards
+deadzone: 0.02

@@ -14,6 +14,7 @@ Two states exist side by side, as in reality:
 
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 
 import numpy as np
@@ -23,11 +24,13 @@ from drone_sim.fc.controller import (
     PILOT_MODES,
     FlightController,
     FlightMode,
+    ModelError,
     Sticks,
     VelocitySetpoint,
 )
 from drone_sim.physics.wind import WindConfig
 from drone_sim.physics.world import BROWNOUT, DroneSim, DroneState
+from drone_sim.rc_link import OK, STAGE2, RcLink, RcLinkConfig
 from drone_sim.sensors.estimator import StateEstimator
 
 
@@ -42,7 +45,12 @@ class Vehicle:
         seed: int = 0,
         ambient_c: float = 25.0,
         scene=None,
+        rc_link: RcLinkConfig | None = None,
+        model_error: ModelError | None = None,
     ) -> None:
+        """``rc_link``: the pilot's radio (delay, losses, failsafe); None: sticks arrive
+        instantly and never fail (scripted flights, missions). ``model_error``: how far the
+        flight controller's idea of the drone is off (None: exact)."""
         if sensors not in ("realistic", "ideal"):
             raise ValueError("sensors must be 'realistic' or 'ideal'")
         self.cfg = cfg if isinstance(cfg, DroneConfig) else load_profile(cfg)
@@ -52,9 +60,11 @@ class Vehicle:
         self.sim = DroneSim(
             self.cfg, timestep, wind=self.wind_cfg, seed=seed, ambient_c=ambient_c, scene=scene
         )
-        self.fc = FlightController(self.cfg, self.sim.airframe)
+        self.fc = FlightController(self.cfg, self.sim.airframe, model_error)
+        self.rc = RcLink(rc_link, seed) if rc_link is not None else None
         self._new_estimator()
-        self.sticks = Sticks()
+        self.sticks = Sticks()  # at the pilot's hands
+        self._fc_sticks = Sticks()  # at the flight controller, after the radio
         self.compute_load = 0.0  # 0..1, set by whatever runs on the onboard computer
         self._state = self.sim.state()
         self._estimate = self.estimator.estimate(self._state)
@@ -98,8 +108,26 @@ class Vehicle:
         return c.idle_w + (c.power_w - c.idle_w) * min(max(self.compute_load, 0.0), 1.0)
 
     # ---- commands ----------------------------------------------------------------------
+    def _radio_blocks_arming(self) -> bool:
+        if self.rc is not None and not self.rc.can_arm:
+            self.fc.say(f"cannot arm: {self.rc.stage}" if self.rc.stage != OK else
+                        "cannot arm: failsafe not cleared")  # fmt: skip
+            return True
+        return False
+
+    def _arming_sticks(self) -> Sticks:
+        """The sticks the arming checks look at: what the FC has from the radio, but with
+        the throttle the higher of that and the pilot's own. Right after a reset the FC
+        has had no packet yet, and a raised throttle must not slip through."""
+        if self.rc is None:
+            return self.sticks
+        thr = max(self._fc_sticks.throttle, self.sticks.throttle)
+        return dataclasses.replace(self._fc_sticks, throttle=thr)
+
     def arm(self) -> bool:
-        return self.fc.arm(self._estimate, self.sticks)
+        if self._radio_blocks_arming():
+            return False
+        return self.fc.arm(self._estimate, self._arming_sticks())
 
     def disarm(self) -> None:
         self.fc.disarm("pilot")
@@ -114,13 +142,21 @@ class Vehicle:
         self.fc.set_mode(mode, self._estimate)
 
     def cycle_mode(self) -> None:
-        """Pilot mode switch: cycles the manual modes only."""
-        modes = [m for m in PILOT_MODES if m in self.fc.available_modes]
-        nxt = modes[(modes.index(self.mode) + 1) % len(modes)] if self.mode in modes else modes[1]
+        """Pilot mode switch: cycles the self-levelling manual modes. ACRO is never one
+        button press away by accident: it has its own key / switch position."""
+        modes = [
+            m for m in PILOT_MODES if m in self.fc.available_modes and m is not FlightMode.ACRO
+        ]
+        if self.mode in modes:
+            nxt = modes[(modes.index(self.mode) + 1) % len(modes)]
+        else:  # from ACRO or GUIDED: the altitude hold if there is one, else ANGLE
+            nxt = modes[min(1, len(modes) - 1)]
         self.set_mode(nxt)
 
     def takeoff(self, altitude: float | None = None) -> None:
-        self.fc.takeoff(self._estimate, self.sticks, altitude)
+        if not self.armed and self._radio_blocks_arming():
+            return
+        self.fc.takeoff(self._estimate, self._arming_sticks(), altitude)
 
     def land(self) -> None:
         self.fc.land(self._estimate)
@@ -141,6 +177,9 @@ class Vehicle:
         self.sim.reset()
         self.fc.reset()
         self.fc.mode = mode
+        if self.rc is not None:
+            self.rc.reset()
+        self._fc_sticks = Sticks()
         self._new_estimator()
         self.compute_load = 0.0
         self.fc.say("reset")
@@ -152,7 +191,8 @@ class Vehicle:
         base = self.cfg.base_avionics_power_w
         for _ in range(n):
             self.sim.avionics_power_w = base + self.compute_power_w
-            throttle = self.fc.update(self._estimate, self.sticks, self.dt)
+            self._radio()
+            throttle = self.fc.update(self._estimate, self._fc_sticks, self.dt)
             self.sim.step(throttle)
             if self.sim.events:
                 for t, text in self.sim.events:
@@ -167,6 +207,20 @@ class Vehicle:
             self._state = self.sim.state()
             self._estimate = self.estimator.estimate(self._state)
         return self._state
+
+    def _radio(self) -> None:
+        """The sticks as the flight controller receives them, and its failsafe."""
+        if self.rc is None:
+            self._fc_sticks = self.sticks
+            return
+        before = self.rc.stage
+        self._fc_sticks, stage = self.rc.update(self.sim.time, self.sticks)
+        if stage != before:
+            self.fc.say(stage if stage != OK else "RC signal back")
+        # A companion computer in GUIDED does not need the pilot's radio (it has its own
+        # link-loss rule); in the pilot's modes stage 2 stops the motors (Betaflight DROP).
+        if stage == STAGE2 and self.fc.armed and self.fc.mode in PILOT_MODES:
+            self.fc.disarm("failsafe (no RC signal)")
 
     def run(self, seconds: float) -> DroneState:
         return self.step(max(1, round(seconds / self.dt)))

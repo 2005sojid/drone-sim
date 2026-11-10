@@ -191,6 +191,9 @@ class SceneParts:
     spawn_xy: tuple[float, float] = (0.0, 0.0)
     spawn_z: float = 0.0
     spawn_yaw_deg: float = 0.0
+    headlight: float = 0.35  # MuJoCo's light at the viewer; 0 for a dark scene
+    sky: tuple[str, str] | None = None  # skybox gradient colours (rgb strings)
+    fill: float = 0.25  # the sky's light from above (no shadows)
 
 
 def room_scene(room: Room, extra_xml: str = "", extra_assets: dict | None = None,

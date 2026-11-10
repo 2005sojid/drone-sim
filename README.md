@@ -7,7 +7,7 @@
 A hardware-agnostic quadcopter simulator: motors, propellers, battery and onboard computer
 are parameters, not assumptions. The physics follows from the parts you pick.
 
-[Русская версия](README.ru.md) · [Drone constructor](docs/constructor.md) · [How it works](docs/how-it-works.md) · [Precision landing](docs/precision-landing.md) · [Vision: classical vs YOLO](docs/vision.md) · [Choosing hardware](docs/hardware.md) · [Hardware matrix](docs/hardware-matrix.md) · [Charging dock](docs/dock.md) · [Your own room](docs/real-world.md) · [Buying the hardware](docs/hardware-sourcing.md) · [How real are the numbers](docs/validation.md) · [Performance & laptops](docs/performance.md)
+[Русская версия](README.ru.md) · [Drone constructor](docs/constructor.md) · [How it works](docs/how-it-works.md) · [Precision landing](docs/precision-landing.md) · [Vision: classical vs YOLO](docs/vision.md) · [Choosing hardware](docs/hardware.md) · [Hardware matrix](docs/hardware-matrix.md) · [Charging dock](docs/dock.md) · [Your own room](docs/real-world.md) · [Worlds for CV](docs/worlds.md) · [Buying the hardware](docs/hardware-sourcing.md) · [How real are the numbers](docs/validation.md) · [Performance & laptops](docs/performance.md)
 
 ![demo flight](docs/media/demo.gif)
 
@@ -36,10 +36,16 @@ a Pixhawk, an F405 board or an ESP32.
   tests of their motors and props: [how close they are](docs/propulsion-validation.md).
   Rigid body and contacts by [MuJoCo](https://mujoco.org).
 - **Built-in flight controller** with the same cascade as Betaflight / PX4 / ArduPilot
-  (angle → rate → torque → mixer). Modes `ANGLE`, `ALT_HOLD` and `GUIDED` (velocity
-  setpoints from a companion computer). Auto takeoff and landing, PX4-style landing
-  detector with a ground-contact stage, arming checks, crash detection. Gains are derived
-  from the airframe, so any sensible profile flies without hand tuning.
+  (angle → rate → torque → mixer). Modes `ANGLE`, `ALT_HOLD`, `ACRO` (Betaflight
+  "Actual" rates and airmode) and `GUIDED` (velocity setpoints from a companion computer).
+  Auto takeoff and landing, PX4-style landing detector with a ground-contact stage,
+  arming checks, crash detection. Gains are derived from the airframe, so any sensible
+  profile flies without hand tuning; `--fc-model-error 0.15` puts its idea of the drone
+  off by up to 15 %, and it learns its hover thrust in flight as ArduPilot does.
+- **The radio between your sticks and the drone:** delay (a FlySky FS-i6 by default),
+  lost packets, and Betaflight's failsafe when the signal goes (hold, then sticks centred
+  and throttle off, then the motors stop). `F` cuts the signal for 2 s to practise it;
+  `--rc-receiver hold` shows the fly-away of a receiver with no failsafe set.
 - **Realism you can switch off.** Wind with height shear and gusts. The FC flies on a
   state *estimate* with GPS / optical-flow / barometer / rangefinder errors.
   `--sensors ideal` and `--wind 0` give the clean version.
@@ -58,8 +64,14 @@ a Pixhawk, an F405 board or an ESP32.
   bridges, charging judged from MuJoCo's own contacts after the drone settles. Four dock
   designs flown in rooms and yards drawn from a seed, or in your own room from a YAML
   file and a photo of your floor. [Dock](docs/dock.md) · [Your room](docs/real-world.md).
+- **Worlds for checking the CV:** a furnished house and a scanned apartment, rooms and
+  yards with photographed floors, each under several lights (day, evening, night; noon,
+  overcast, low sun, dusk), with the camera's auto exposure. The marker detection is scored
+  in all of them, and you can fly and dock there. [Worlds](docs/worlds.md).
 - **Fly it** with the keyboard, any gamepad, or a **real RC transmitter over USB**
-  (EdgeTX/OpenTX radios appear as joysticks). Learn on the same radio you will fly.
+  (EdgeTX/OpenTX radios appear as joysticks; a FlySky FS-i6 through an ESP32-S3 dongle:
+  [firmware/ibus_usb_dongle](firmware/ibus_usb_dongle/README.md)). Learn on the same radio
+  you will fly.
 - **Three views:** chase camera, the drone's own FPV camera (mount, tilt, FOV and
   resolution from the profile), and a line-of-sight pilot view from the ground.
 - **HUD** in the style of a glass cockpit: quiet dark cards around the edges, the 3D view
@@ -88,7 +100,7 @@ a Pixhawk, an F405 board or an ESP32.
   [Details and accuracy](docs/constructor.md).
 - **Any rotor layout:** quad, hexa, octo (X or +) or your own motor positions; the mixer
   is checked for controllability.
-- Runs natively on **Windows**, Linux and macOS. 370+ tests.
+- Runs natively on **Windows**, Linux and macOS. 550+ tests.
 
 <table>
 <tr>
@@ -118,6 +130,8 @@ and the drone finds the marker and lands on it by itself.
 drone-sim fly esp32_mini              # another profile
 drone-sim fly my_drone.yaml           # your own profile
 drone-sim fly --mode angle            # self-levelling, manual throttle
+drone-sim fly --mode acro             # rates, nothing levels the drone (Betaflight-like)
+drone-sim fly --world house --light evening   # a furnished house, curtains drawn
 drone-sim fly --input rc              # USB RC transmitter
 drone-sim fly --view fpv              # start in the onboard camera
 drone-sim info quad450_jetson         # will it fly, for how long?
@@ -141,7 +155,8 @@ drone-sim fly --headless --script demo --record demo.gif
 | `Shift` | | precision (half stick) |
 | `Enter` | `A` | arm / disarm |
 | `T` / `L` | `Y` / `B` | auto takeoff / auto land |
-| `M`, `1`, `2` | `X` | next mode, `ANGLE`, `ALT_HOLD` |
+| `M`, `1`, `2`, `3` | `X`, left stick press | next mode (`ANGLE` ↔ `ALT_HOLD`), `ANGLE`, `ALT_HOLD`, `ACRO` |
+| `F` | | radio test: no signal for 2 s (failsafe) |
 | `C` | `RB` | chase → FPV → pilot view |
 | `G` | `LB` | precision landing on the marker (any stick: take over) |
 | `R` | `Back` | reset |
@@ -150,12 +165,23 @@ drone-sim fly --headless --script demo --record demo.gif
 | `P`, `H`, `Esc` | `Start` | pause, help, quit |
 
 **RC transmitter:** the default map is AETR (CH1 roll, CH2 pitch, CH3 throttle, CH4 yaw),
-CH5 arm switch, CH6 mode switch (low = `ANGLE`). Different radio? Run `drone-sim joystick`,
-then pass a map: `drone-sim fly --input rc --rc-map configs/rc_edgetx.yaml`.
+CH5 arm switch, CH6 mode switch (low = `ANGLE`, middle and high = `ALT_HOLD`; `modes:` in
+the map puts `ACRO` on a position). Different radio? Run `drone-sim joystick`, then pass a
+map: `drone-sim fly --input rc --rc-map configs/rc_edgetx.yaml`.
 
 **Modes:** in `ALT_HOLD` (default) the throttle stick sets climb rate and the drone holds
 its height when the stick is centred. In `ANGLE` the throttle stick sets thrust (centre =
-hover), as in ArduPilot's Stabilize: you manage height yourself.
+hover), as in ArduPilot's Stabilize: you manage height yourself. In `ACRO` the sticks set
+rotation rates (70 °/s at the centre, 670 °/s at full stick: Betaflight's defaults, set
+per profile in `fc.acro_rates`), nothing levels the drone, and the throttle stick sets the
+motors' power directly, so where it hovers depends on the drone and the battery. Airmode:
+once the throttle has been above 25 % the drone stays controllable at zero throttle. The
+mode button never cycles into `ACRO`; it has its own key.
+
+**The radio** (in `fly`; `land` and `dock` run without one, and in `GUIDED` the drone does not need it): `--rc-latency` (ms, 15 by
+default: an FS-i6, measured), `--rc-loss` (fraction of packets), `--rc-receiver
+preset|hold|no_pulses` (what the receiver does when the signal is lost), `--no-rc-link`.
+With a real radio in the chain (the FS-i6 dongle) use `--no-rc-link`.
 
 ## Shipped profiles
 
@@ -242,9 +268,11 @@ Details, equations and design choices: [docs/how-it-works.md](docs/how-it-works.
   under it: wind and gusts, estimator errors, camera degradation, compute and link timing
 - [x] **Drone constructor**: shop-listing characteristics → checks, ranges, test flight, profile
 - [x] **Vision compared**: helipad by classical CV and by YOLO (trained here), timed on ESP32 / S3 / P4 / Pi / Jetson
+- [x] **Worlds for CV**: a house, an apartment, rooms and yards under several lights, auto exposure
+- [x] **Pilot's control as on a real drone**: ACRO with Betaflight rates and airmode, the radio's delay, losses and failsafe, an FC model that is off and learns its hover thrust
 - [ ] **3. Object tracking**: YOLO + tracker, keep the target in frame and follow it
   (the YOLO11n benchmarks are already in the profiles)
-- [ ] **4. Real firmware in the loop**: ArduPilot SITL via its JSON physics interface, PX4, Betaflight-style RC control
+- [ ] **4. Real firmware in the loop**: ArduPilot SITL via its JSON physics interface, PX4
 - [ ] **5. Gimbal and nested markers**: keep the marker in view in strong wind
 - [ ] **6. GPS-denied navigation**: visual odometry and map matching
 
@@ -264,14 +292,18 @@ Details, equations and design choices: [docs/how-it-works.md](docs/how-it-works.
   the report shows the range. Its coreless-motor prop class is fitted to only three tests.
   Frame flex, ESC firmware quirks and bad connectors are not modelled.
   [Details](docs/constructor.md#how-close-it-is).
-- Lighting is fixed (no sun glare, no dusk); wind does not interact with obstacles.
+- Lighting: MuJoCo's renderer, shadows but no reflections or bounced light, no sun
+  glare in the lens. Wind does not interact with obstacles. The ceiling effect (more thrust
+  just under a ceiling) is not modelled; the ground effect is, over the floor and furniture.
+- The ESP32-S3 dongle firmware for the FS-i6 is written and its iBUS decoding tested, but
+  it has not run on a board yet.
 
 ## Development
 
 ```powershell
 pip install -e ".[dev]"
 git config core.hooksPath .githooks   # once: run the checks before every push
-python scripts/check.py                # lint, format, 370+ tests, a smoke landing (~5 min)
+python scripts/check.py                # lint, format, 550+ tests, a smoke landing (~5 min)
 python scripts/check.py --quick        # lint and format only
 ```
 

@@ -24,3 +24,5 @@ Thumbs.db
 /yolo11n.pt
 /models/v1/
 /results/
+# Downloaded worlds and textures (drone-sim world fetch): hundreds of MB, other licences
+/data/

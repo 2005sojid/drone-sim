@@ -363,12 +363,16 @@ def build_mjcf(
     assets_xml: str = "",
     spawn_z: float = 0.011,
     spawn_yaw_deg: float = 0.0,
+    headlight: float = 0.35,
+    sky: tuple[str, str] | None = None,
+    fill: float = 0.25,
 ) -> str:
     """The scene. ``scenery``, the ground and the light can be replaced (the CV dataset
     generator does, to vary what a detector sees; a room with a dock does too); by default
     it is the training field. ``assets_xml``: extra textures and materials the scenery
     uses. ``spawn_z``: height of the surface the drone starts on (the field's pad: 11 mm)."""
     af = Airframe.from_config(cfg)
+    sky = sky or ("0.45 0.62 0.86", "0.88 0.93 0.98")
     scenery = _scenery_xml() if scenery is None else scenery
     spawn = (spawn_xy[0], spawn_xy[1], af.rest_height + spawn_z)
     extent = max(1.0, af.arm_length * 8)
@@ -383,12 +387,12 @@ def build_mjcf(
     <quality shadowsize="8192" offsamples="4"/>
     <map znear="0.005" zfar="400" haze="0.25" shadowclip="{12 / extent:.3g}"/>
     <rgba haze="0.82 0.88 0.95 1"/>
-    <headlight ambient="{ambient:.3g} {ambient:.3g} {ambient * 1.08:.3g}" diffuse="0.35 0.35 0.35"
-               specular="0 0 0"/>
+    <headlight ambient="{ambient:.3g} {ambient:.3g} {ambient * 1.08:.3g}"
+               diffuse="{headlight:.3g} {headlight:.3g} {headlight:.3g}" specular="0 0 0"/>
   </visual>
   <asset>
-    <texture name="sky" type="skybox" builtin="gradient" rgb1="0.45 0.62 0.86"
-             rgb2="0.88 0.93 0.98" width="512" height="3072"/>
+    <texture name="sky" type="skybox" builtin="gradient" rgb1="{sky[0]}"
+             rgb2="{sky[1]}" width="512" height="3072"/>
     <texture name="grid" type="2d" {ground_texture}{size_attr}/>
     <material name="ground" texture="grid" texrepeat="{ground_repeat:.3g} {ground_repeat:.3g}"
               texuniform="true" reflectance="0.0"/>
@@ -398,7 +402,7 @@ def build_mjcf(
   </asset>
   <worldbody>
     <light name="sky_fill" directional="true" castshadow="false" pos="0 0 50"
-           dir="-0.3 0.4 -1" diffuse="0.25 0.25 0.25"/>
+           dir="-0.3 0.4 -1" diffuse="{fill:.3g} {fill:.3g} {fill:.3g}"/>
     <geom name="ground" type="plane" size="150 150 0.1" material="ground"
           friction="1.0 0.01 0.001"/>
     {scenery}

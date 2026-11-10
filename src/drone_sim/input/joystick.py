@@ -44,6 +44,7 @@ class GamepadInput(InputSource):
         pygame.CONTROLLER_BUTTON_BACK: Command.RESET,
         pygame.CONTROLLER_BUTTON_START: Command.PAUSE,
         pygame.CONTROLLER_BUTTON_LEFTSHOULDER: Command.MISSION,
+        pygame.CONTROLLER_BUTTON_LEFTSTICK: Command.MODE_ACRO,  # press the left stick in
     }
 
     def __init__(self, pad) -> None:
@@ -71,7 +72,7 @@ class GamepadInput(InputSource):
                 self._pressed.discard(button)
 
         climb = -self._axis(pygame.CONTROLLER_AXIS_LEFTY)
-        if ctx.mode is FlightMode.ANGLE:
+        if ctx.direct_throttle:
             throttle = self.integrator.update(climb, dt, ctx)
         else:
             self.integrator.update(0.0, dt, ctx)
@@ -83,6 +84,13 @@ class GamepadInput(InputSource):
             throttle=throttle,
         )
         return sticks, commands
+
+
+MODE_COMMANDS = {
+    FlightMode.ANGLE: Command.MODE_ANGLE,
+    FlightMode.ALT_HOLD: Command.MODE_ALT_HOLD,
+    FlightMode.ACRO: Command.MODE_ACRO,
+}
 
 
 @dataclass
@@ -97,6 +105,15 @@ class RcMap:
     mode: int | None = 5
     invert: list[str] = field(default_factory=list)  # e.g. ["pitch"]
     deadzone: float = 0.02
+    # The mode switch, low / middle / high. Up is ALT_HOLD unless you put ACRO there: on a
+    # 2-position switch "up" must not drop a beginner into a mode that does not level.
+    modes: list[str] = field(default_factory=lambda: ["ANGLE", "ALT_HOLD", "ALT_HOLD"])
+
+    def __post_init__(self) -> None:
+        names = [m.value for m in MODE_COMMANDS]
+        if len(self.modes) != 3 or any(str(m).upper() not in names for m in self.modes):
+            raise ValueError(f"modes: three of {', '.join(names)} (switch low, middle, high)")
+        self.modes = [str(m).upper() for m in self.modes]
 
     @classmethod
     def load(cls, path: str | Path) -> RcMap:
@@ -148,13 +165,18 @@ class RcTransmitterInput(InputSource):
 
         mode_raw = self._raw(self.map.mode)
         if mode_raw is not None:
-            mode = FlightMode.ANGLE if mode_raw < -0.33 else FlightMode.ALT_HOLD
+            value = -mode_raw if "mode" in self.map.invert else mode_raw
+            mode = mode_from_switch(value, self.map.modes)
             if mode != self._mode_state:
-                commands.append(
-                    Command.MODE_ANGLE if mode is FlightMode.ANGLE else Command.MODE_ALT_HOLD
-                )
+                commands.append(MODE_COMMANDS[mode])
             self._mode_state = mode
         return sticks, commands
+
+
+def mode_from_switch(value: float, modes=("ANGLE", "ALT_HOLD", "ALT_HOLD")) -> FlightMode:
+    """The mode channel (-1..1): low, middle or high, and the mode set for it."""
+    pos = 0 if value < -0.33 else (1 if value < 0.33 else 2)
+    return FlightMode(modes[pos])
 
 
 def detect_devices() -> list[InputSource]:

@@ -286,7 +286,9 @@ def test_monte_carlo_spread_is_reproducible_and_given_values_stay_fixed():
 def test_no_altitude_sensor_means_angle_mode_only():
     cfg = assemble(_spec()).profile()
     v = Vehicle(cfg, sensors="ideal")
-    assert v.fc.available_modes == (FlightMode.ANGLE,) and v.mode is FlightMode.ANGLE
+    # ANGLE, and ACRO (the gyro is enough); nothing that holds a height.
+    assert v.fc.available_modes == (FlightMode.ANGLE, FlightMode.ACRO)
+    assert v.mode is FlightMode.ANGLE
     v.takeoff(1.0)
     assert not v.fc.armed and "altitude sensor" in v.messages()[-1]
     v.set_mode(FlightMode.GUIDED)

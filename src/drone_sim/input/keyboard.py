@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import pygame
 
-from drone_sim.fc.controller import FlightMode, Sticks
+from drone_sim.fc.controller import Sticks
 from drone_sim.input.base import Command, FlightContext, InputSource, ThrottleIntegrator
 
 KEY_COMMANDS = {
@@ -23,8 +23,10 @@ KEY_COMMANDS = {
     pygame.K_m: Command.MODE_NEXT,
     pygame.K_1: Command.MODE_ANGLE,
     pygame.K_2: Command.MODE_ALT_HOLD,
+    pygame.K_3: Command.MODE_ACRO,
     pygame.K_r: Command.RESET,
     pygame.K_g: Command.MISSION,
+    pygame.K_f: Command.RC_OUTAGE,
     pygame.K_c: Command.CAMERA,
     pygame.K_TAB: Command.HUD_MODE,
     pygame.K_F11: Command.FULLSCREEN,
@@ -42,7 +44,8 @@ HELP_LINES = [
     ("Enter", "arm / disarm motors"),
     ("T / L", "auto takeoff / auto land"),
     ("G", "precision landing on the marker (any stick = take over)"),
-    ("M, 1, 2", "next mode, ANGLE, ALT_HOLD"),
+    ("M, 1, 2, 3", "next mode, ANGLE, ALT_HOLD, ACRO"),
+    ("F", "radio test: no signal for 2 s (failsafe)"),
     ("C", "switch view: chase, FPV, pilot"),
     ("Tab", "HUD: full, minimal, off"),
     ("F11", "fullscreen"),
@@ -99,7 +102,7 @@ class KeyboardInput(InputSource):
         return Sticks(roll=roll, pitch=pitch, yaw=yaw, throttle=throttle), []
 
     def throttle_from_climb(self, climb: float, dt: float, ctx: FlightContext) -> float:
-        if ctx.mode is FlightMode.ANGLE:
+        if ctx.direct_throttle:
             return self.integrator.update(climb, dt, ctx)
         self.integrator.update(0.0, dt, ctx)  # keep its mode tracking current
         return 0.5 + 0.5 * climb

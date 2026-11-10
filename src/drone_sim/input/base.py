@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum, auto
 
-from drone_sim.fc.controller import FlightMode, Sticks
+from drone_sim.fc.controller import DIRECT_THROTTLE_MODES, FlightMode, Sticks
 
 
 class Command(Enum):
@@ -17,6 +17,8 @@ class Command(Enum):
     MODE_NEXT = auto()
     MODE_ANGLE = auto()
     MODE_ALT_HOLD = auto()
+    MODE_ACRO = auto()
+    RC_OUTAGE = auto()  # the radio goes quiet for a moment: see what the failsafe does
     RESET = auto()
     CAMERA = auto()
     PAUSE = auto()
@@ -34,6 +36,12 @@ class FlightContext:
     mode: FlightMode
     armed: bool
     airborne: bool
+    hover_throttle: float = 0.5  # the throttle stick that hovers (ACRO: depends on the drone)
+
+    @property
+    def direct_throttle(self) -> bool:
+        """The throttle stick sets the motors' power (ANGLE, ACRO), not a climb rate."""
+        return self.mode in DIRECT_THROTTLE_MODES
 
 
 class InputSource:
@@ -41,7 +49,7 @@ class InputSource:
 
     name = "input"
     #: True when the throttle stick springs back to centre (keyboard, gamepad).
-    #: In ANGLE mode such devices integrate the throttle instead of using it directly.
+    #: In ANGLE and ACRO such devices integrate the throttle instead of using it directly.
     self_centering_throttle = True
 
     def read(self, dt: float, ctx: FlightContext) -> tuple[Sticks, list[Command]]:
@@ -55,9 +63,10 @@ class InputSource:
 
 
 class ThrottleIntegrator:
-    """Turns a self-centring stick into an absolute throttle for ANGLE mode.
+    """Turns a self-centring stick into an absolute throttle for ANGLE and ACRO.
 
-    Push up to add throttle, down to remove it, let go to keep it. Centre (0.5) is hover.
+    Push up to add throttle, down to remove it, let go to keep it. A mode switch in the air
+    starts it at hover (ANGLE: 0.5; ACRO: wherever this drone hovers).
     """
 
     def __init__(self, rate: float = 0.6) -> None:
@@ -68,8 +77,8 @@ class ThrottleIntegrator:
 
     def update(self, stick: float, dt: float, ctx: FlightContext) -> float:
         if ctx.mode is not self._last_mode or ctx.armed != self._last_armed:
-            # Entering ANGLE in the air: start at hover so the drone does not drop.
-            self.value = 0.5 if (ctx.airborne and ctx.armed) else 0.0
+            # Entering ANGLE / ACRO in the air: start at hover so the drone does not drop.
+            self.value = ctx.hover_throttle if (ctx.airborne and ctx.armed) else 0.0
         self._last_mode, self._last_armed = ctx.mode, ctx.armed
         self.value = min(max(self.value + stick * self.rate * dt, 0.0), 1.0)
         return self.value

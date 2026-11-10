@@ -53,12 +53,29 @@ def _quality_arg(parser: argparse.ArgumentParser) -> None:
 def cmd_fly(args: argparse.Namespace) -> int:
     from drone_sim.app.app import AppOptions, FlightApp
 
+    try:
+        rc_link = _rc_link(args)
+    except ValueError as e:
+        print(f"radio: {e}")
+        return 2
+    model_error = None
+    if args.fc_model_error:
+        if not 0 < args.fc_model_error < 0.9:
+            print("--fc-model-error: a fraction between 0 and 0.9, e.g. 0.15")
+            return 2
+        from drone_sim.fc.controller import ModelError
+
+        model_error = ModelError.random(args.fc_model_error, args.seed)
+        e = model_error
+        print(f"FC model off: mass {e.mass:+.0%}, inertia {e.inertia:+.0%}, thrust {e.thrust:+.0%}")
     _describe(load_profile(args.profile))
     opts = AppOptions(
         profile=args.profile,
         input=args.input,
         rc_map=args.rc_map,
-        mode=FlightMode.ANGLE if args.mode == "angle" else FlightMode.ALT_HOLD,
+        mode={"angle": FlightMode.ANGLE, "acro": FlightMode.ACRO}.get(
+            args.mode, FlightMode.ALT_HOLD
+        ),
         size=args.size,
         quality=args.quality,
         view=args.view,
@@ -74,7 +91,22 @@ def cmd_fly(args: argparse.Namespace) -> int:
         seed=args.seed,
         ambient_c=args.temp,
         mission=args.app,
+        world=args.world,
+        light=args.light,
+        rc_link=rc_link,
+        model_error=model_error,
     )
+    if args.light and not args.world:
+        print("--light is the light of a --world; add --world (drone-sim world list)")
+        return 2
+    if args.world:
+        from drone_sim.worlds import catalog
+
+        try:  # a typo or a world not downloaded yet: say so before opening a window
+            catalog.place(args.world, args.light, args.seed)
+        except (ValueError, FileNotFoundError) as e:
+            print(e)
+            return 2
     FlightApp(opts).run()
     return 0
 
@@ -229,6 +261,9 @@ def cmd_dock(args: argparse.Namespace) -> int:
     if args.cases:
         print("--cases picks setups for --sweep; add --sweep")
         return 2
+    if args.light and not args.world:
+        print("--light is the light of a --world; add --world (drone-sim world list)")
+        return 2
     args.runs = args.runs or 1
     case = docking.Case(
         "cli",
@@ -239,6 +274,8 @@ def cmd_dock(args: argparse.Namespace) -> int:
         args.sun,
         args.friction,
         room_file=args.room or "",
+        world=args.world or "",
+        light=args.light or "",
     )
     try:  # a typo should say so, not fly and report "not charging"
         docking.check_case(case)
@@ -260,6 +297,80 @@ def cmd_dock(args: argparse.Namespace) -> int:
     if args.runs > 1:
         print(f"{ok}/{args.runs} charging")
     return 1 if errors else 0
+
+
+def cmd_world(args: argparse.Namespace) -> int:
+    """Textured worlds for testing computer vision (worlds/)."""
+    import csv
+    from pathlib import Path
+
+    from drone_sim.worlds import catalog
+
+    if args.action == "list":
+        for w in catalog.WORLDS.values():
+            ready = "ready" if catalog.is_ready(w) else f"not downloaded (~{w.download_mb} MB)"
+            lights = ", ".join(catalog.lights_for(w.outdoor))
+            print(f"{w.name:14} {w.title}; {ready}")
+            print(f"{'':14} light: {lights}; {w.license}")
+        return 0
+    names = list(catalog.WORLDS) if not args.names or args.names == ["all"] else args.names
+    unknown = [n for n in names if n not in catalog.WORLDS]
+    if unknown:
+        print(f"no such world: {', '.join(unknown)}; the worlds are: {', '.join(catalog.WORLDS)}")
+        return 2
+    if args.action == "fetch":
+        needs_meshes = [n for n in names if catalog.world(n).kind == "mesh"]
+        if needs_meshes:
+            try:
+                import collada  # noqa: F401  (the AWS house is COLLADA)
+                import trimesh  # noqa: F401
+            except ImportError:
+                print(f"{', '.join(needs_meshes)}: the mesh loaders are not installed: "
+                      'pip install -e ".[worlds]" (trimesh, pycollada)')  # fmt: skip
+                return 2
+        for n in names:
+            print(f"{n}: {catalog.fetch(n, convert_again=args.convert_again)}")
+        return 0
+    from drone_sim.worlds import cvcheck
+
+    missing = [n for n in names if not catalog.is_ready(catalog.world(n))]
+    if missing:
+        print(f"not downloaded: {', '.join(missing)}: drone-sim world fetch {' '.join(missing)}")
+        return 2
+    if args.patches < 1 or args.frames < 1:
+        print("--patches and --frames must be at least 1")
+        return 2
+    wanted = [s.strip() for s in args.lights.split(",")] if args.lights else None
+    scores = []
+    for n in names:
+        w = catalog.world(n)
+        own = list(catalog.lights_for(w.outdoor))
+        lights = own if wanted is None else [x for x in wanted if x in own]
+        if not lights:
+            print(f"{n}: skipped, its lights are {', '.join(own)}")
+        for light in lights:
+            for k in range(args.patches):
+                s = cvcheck.check(n, light, args.airframe, frames=args.frames, seed=args.seed + k)
+                scores.append(s)
+    if not scores:
+        print("nothing to check: no world has those lights")
+        return 2
+    rows = cvcheck.table(scores)
+    print(cvcheck.format_table(rows))
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with out.open("w", newline="", encoding="utf-8") as fh:
+        wr = csv.DictWriter(fh, list(rows[0]))
+        wr.writeheader()
+        wr.writerows(rows)
+    import cv2
+
+    _, png = cv2.imencode(".png", cvcheck.contact_sheet(scores[:: args.patches]))
+    sheet = Path(args.sheet)
+    sheet.parent.mkdir(parents=True, exist_ok=True)
+    sheet.write_bytes(png.tobytes())
+    print(f"results -> {out}, sample frames -> {args.sheet}")
+    return 0
 
 
 def cmd_floor_photo(args: argparse.Namespace) -> int:
@@ -476,6 +587,47 @@ def cmd_joystick(args: argparse.Namespace) -> int:
     return 0
 
 
+def _radio_args(p: argparse.ArgumentParser) -> None:
+    from drone_sim.rc_link import RECEIVER_MODES, RcLinkConfig
+
+    d = RcLinkConfig()
+    g = p.add_argument_group("radio (pilot's transmitter -> flight controller)")
+    g.add_argument(
+        "--rc-latency",
+        type=float,
+        default=d.latency_ms,
+        help=f"stick to FC delay, ms (default {d.latency_ms:g}: a FlySky FS-i6)",
+    )
+    g.add_argument(
+        "--rc-loss",
+        type=float,
+        default=d.loss,
+        help="fraction of packets lost, e.g. 0.05 at the edge of range",
+    )
+    g.add_argument(
+        "--rc-receiver",
+        choices=RECEIVER_MODES,
+        default=d.receiver,
+        help="on signal loss: preset = failsafe set in the transmitter (throttle "
+        "-100 %%); hold = not set, it repeats the last sticks (fly-away); "
+        "no_pulses = it stops sending (ExpressLRS)",
+    )
+    g.add_argument("--no-rc-link", action="store_true",
+                   help="sticks reach the FC instantly and never fail")  # fmt: skip
+    p.add_argument("--fc-model-error", type=float, default=0.0, metavar="F",
+                   help="the FC's idea of the mass, inertia and thrust is off by up to F "
+                        "(0.15 = 15 %%, drawn from --seed); it learns its hover thrust "
+                        "in flight, as ArduPilot does")  # fmt: skip
+
+
+def _rc_link(args: argparse.Namespace):
+    from drone_sim.rc_link import RcLinkConfig
+
+    if args.no_rc_link:
+        return None
+    return RcLinkConfig(latency_ms=args.rc_latency, loss=args.rc_loss, receiver=args.rc_receiver)
+
+
 def _world_args(p: argparse.ArgumentParser) -> None:
     g = p.add_argument_group("world")
     g.add_argument("--wind", type=float, default=0.0, help="mean wind at 10 m height, m/s")
@@ -532,7 +684,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     fly.add_argument("--input", choices=["auto", "keyboard", "gamepad", "rc"], default="auto")
     fly.add_argument("--rc-map", help="YAML file with the RC transmitter axis map")
-    fly.add_argument("--mode", choices=["althold", "angle"], default="althold")
+    fly.add_argument("--mode", choices=["althold", "angle", "acro"], default="althold")
     fly.add_argument("--view", choices=["chase", "fpv", "pilot"], default="chase")
     fly.add_argument(
         "--size", type=_size, help="window size, e.g. 1600x900 (default: 85 %% of screen)"
@@ -549,6 +701,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--app", choices=["precision-landing"], help="start an autonomous mission (or press G)"
     )
     _world_args(fly)
+    _radio_args(fly)
+    fly.add_argument(
+        "--world",
+        default=None,
+        help="fly in a textured world (drone-sim world list): house, apartment...",
+    )
+    fly.add_argument("--light", default=None, help="with --world: its light (day, night...)")
     fly.set_defaults(func=cmd_fly)
 
     land = sub.add_parser(
@@ -615,6 +774,14 @@ def build_parser() -> argparse.ArgumentParser:
     dk.add_argument("--friction", type=float, default=None, help="feet on the dock (0.4)")
     dk.add_argument("--room", default=None,
                     help="a real room YAML (docs/real-world.md), not --surface")  # fmt: skip
+    dk.add_argument(
+        "--world",
+        default=None,
+        help="a world instead (drone-sim world list): house, apartment, yard_grass...",
+    )
+    dk.add_argument("--light", default=None,
+                    help="with --world: day, evening, night (indoors); noon, overcast, "
+                    "low_sun, dusk (yards)")  # fmt: skip
     dk.add_argument("--runs", type=int, default=None,
                     help="flights, each its own room layout (default 1; 50 per setup with "
                     "--sweep)")  # fmt: skip
@@ -625,6 +792,19 @@ def build_parser() -> argparse.ArgumentParser:
     dk.add_argument("--jobs", type=int, default=None, help="with --sweep: parallel processes")
     dk.add_argument("--out", default="results/docking.csv", help="with --sweep: CSV of flights")
     dk.set_defaults(func=cmd_dock)
+
+    wd = sub.add_parser("world", help="textured worlds for testing CV: list, fetch, check")
+    wd.add_argument("action", choices=["list", "fetch", "check"])
+    wd.add_argument("names", nargs="*", help="worlds (default: all)")
+    wd.add_argument("--lights", default="", help="check: only these lights (a,b,...)")
+    wd.add_argument("--frames", type=int, default=60, help="check: frames per world, light, patch")
+    wd.add_argument("--patches", type=int, default=2, help="check: open patches of floor")
+    wd.add_argument("--airframe", default="esp32_mini", help="check: whose camera")
+    wd.add_argument("--seed", type=int, default=0)
+    wd.add_argument("--out", default="results/cv_worlds.csv")
+    wd.add_argument("--sheet", default="results/cv_worlds.png", help="check: sample frames")
+    wd.add_argument("--convert-again", action="store_true", help="fetch: redo the conversion")
+    wd.set_defaults(func=cmd_world)
 
     fp = sub.add_parser(
         "floor-photo", help="a phone photo of your floor (with a printed marker) -> floor tile"

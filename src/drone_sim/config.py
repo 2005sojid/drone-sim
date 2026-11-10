@@ -276,6 +276,12 @@ class CameraConfig:
     noise_std: float = 2.0  # sensor noise, in 0..255 grey levels
     distortion_k1: float = 0.0  # radial lens distortion (negative = barrel, wide lenses)
     pipeline_latency_ms: float = 30.0  # sensor readout + ISP + driver, glass to memory
+    # Auto exposure: in a darker scene the camera exposes longer (more blur), then raises
+    # its gain (more noise), as a real one does; exposure_ms is the exposure in the scene
+    # as drawn. Off by default: the shipped results were measured with a fixed exposure.
+    auto_exposure: bool = False
+    max_exposure_ms: float = 40.0  # ~1 / fps for a camera at 25 fps
+    max_gain: float = 16.0  # analog gain, 24 dB (OV2640 class) [E]
 
     @property
     def vertical_fov_deg(self) -> float:
@@ -336,6 +342,10 @@ class ComponentConfig:
     power_w: float = 0.0
 
 
+BF_RATES = (70.0, 670.0, 0.0)
+RATE_AXES = ("roll", "pitch", "yaw")
+
+
 @dataclass(frozen=True)
 class FlightControllerConfig:
     """Pilot-facing limits. Control gains are derived from the airframe (see fc.gains)."""
@@ -357,6 +367,10 @@ class FlightControllerConfig:
     spool_up_s: float = 0.5
     # Optional manual overrides of the auto-derived gains, e.g. {"rate_kp": 20.0}.
     gains: dict[str, float] = field(default_factory=dict)
+    # ACRO stick rates, Betaflight "Actual" style: (centre deg/s, max deg/s, expo 0..1) for
+    # roll, pitch, yaw. Betaflight's defaults (4.3 and later): 70, 670, 0 on every axis. In a
+    # profile: one [centre, max, expo] for all axes, or {roll: [...], yaw: [...]}.
+    acro_rates: tuple = (BF_RATES, BF_RATES, BF_RATES)
 
 
 @dataclass(frozen=True)
@@ -479,6 +493,39 @@ def _check_compute(c: ComputeConfig, where: str) -> ComputeConfig:
     return c
 
 
+def _parse_rates(raw: Any, where: str) -> tuple:
+    """acro_rates: one [centre, max, expo] for every axis, or a mapping by axis."""
+    if isinstance(raw, dict):
+        unknown = set(raw) - set(RATE_AXES)
+        if unknown:
+            raise ConfigError(
+                f"{where}: acro_rates axes are roll, pitch, yaw; got {sorted(unknown)}"
+            )
+        rows = [raw.get(a, BF_RATES) for a in RATE_AXES]
+    elif (
+        isinstance(raw, (list, tuple))
+        and len(raw) == 3
+        and all(isinstance(r, (list, tuple)) for r in raw)
+    ):
+        rows = list(raw)
+    else:
+        rows = [raw] * 3
+    out = []
+    for axis, row in zip(RATE_AXES, rows, strict=True):
+        ok = isinstance(row, (list, tuple)) and len(row) == 3
+        ok = ok and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in row)
+        if not ok:
+            raise ConfigError(f"{where}: acro_rates {axis} must be [centre deg/s, max deg/s, expo]")
+        center, top, expo = (float(v) for v in row)
+        if not (0 < center <= top <= 1998 and 0 <= expo <= 1):
+            raise ConfigError(
+                f"{where}: acro_rates {axis}: need 0 < centre <= max <= 1998 deg/s and expo in "
+                f"[0, 1], got {list(row)}"
+            )
+        out.append((center, top, expo))
+    return tuple(out)
+
+
 def _positive(where: str, **values: float) -> None:
     for key, value in values.items():
         if value is None or not value > 0:
@@ -599,6 +646,7 @@ def parse_profile(raw: dict[str, Any], source: Path | None = None) -> DroneConfi
         _build(ComponentConfig, c, f"{where} [components]") for c in raw.get("components", []) or []
     )
     fc = _build(FlightControllerConfig, raw.get("fc", {}) or {}, f"{where} [fc]")
+    fc = dataclasses.replace(fc, acro_rates=_parse_rates(fc.acro_rates, f"{where} [fc]"))
     if fc.land_speed_mps < 0.4:
         # Below 1 m the descent slows to 60 %; it must stay clearly above the landing
         # detector's "not moving" threshold (0.1 m/s), or touchdown is detected late.

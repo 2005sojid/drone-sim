@@ -21,6 +21,8 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6"]
+# Downloaded 3D worlds (drone-sim world fetch): loading their meshes.
+worlds = ["trimesh>=4", "pycollada>=0.8"]
 
 [project.scripts]
 drone-sim = "drone_sim.cli:main"
