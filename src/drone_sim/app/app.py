@@ -21,6 +21,15 @@ from drone_sim.vehicle import Vehicle
 MISSIONS = ("precision-landing",)
 TAKEOVER = 0.3  # stick deflection that hands control back to the pilot
 RC_OUTAGE_S = 2.0  # the F key: the radio goes quiet this long (failsafe practice)
+CV_INSET_HOLD_S = 3.0  # the CV picture stays up this long after a mission ends
+
+
+def shows_cv(mission, now: float) -> bool:
+    """The small picture shows what the CV code sees while a mission runs and for a few
+    seconds after it ends; then the other camera again, not a frozen frame."""
+    if mission is None:
+        return False
+    return not mission.done or now - mission.phase_t < CV_INSET_HOLD_S
 
 
 @dataclass
@@ -359,7 +368,7 @@ class FlightApp:
         m = self.mission
         inset = None
         if self.hud_mode != "off":
-            inset = self._cv_inset(m) if m is not None else None
+            inset = self._cv_inset(m) if shows_cv(m, v.state.time) else None
             if inset is None:
                 inset = self._view_inset("chase" if self.view == "fpv" else "fpv", w, h, dt)
         self.hud.draw(

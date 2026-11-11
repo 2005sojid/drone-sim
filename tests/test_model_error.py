@@ -28,9 +28,9 @@ def _flight(v: Vehicle) -> str:
         alts.append(v.state.altitude)
     if abs(np.mean(alts) - 2.0) > 0.15 or np.ptp(alts) > 0.2:
         return f"height {np.mean(alts):.2f} +- {np.ptp(alts):.2f}"
-    v.set_sticks(Sticks(pitch=0.6, throttle=0.5))
+    v.set_sticks(Sticks(pitch=-0.6, throttle=0.5))  # backwards: a gate's top bar is at 2 m ahead
     v.run(1.5)
-    if v.state.velocity[0] < 0.5:
+    if v.state.velocity[0] > -0.5:
         return "no forward flight"
     v.set_sticks(CENTER)
     v.run(4.0)

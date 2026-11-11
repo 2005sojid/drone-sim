@@ -33,7 +33,7 @@ from enum import StrEnum
 import numpy as np
 
 from drone_sim.companion.runtime import CommandChannel, VisionPipeline, VisionResult
-from drone_sim.fc.controller import TIP_OVER, FlightMode, Sticks
+from drone_sim.fc.controller import CRASHED, TIP_OVER, FlightMode, Sticks
 from drone_sim.vehicle import Vehicle
 
 
@@ -326,7 +326,7 @@ class PrecisionLanding:
             return
         if self._started and not v.armed:
             reason = v.fc.disarm_reason or "disarmed"
-            if reason == TIP_OVER:
+            if reason in (TIP_OVER, CRASHED):
                 self._set(Phase.CRASHED, reason)
             elif self.phase is Phase.ABORT:
                 self._set(Phase.OFF_PAD, reason)

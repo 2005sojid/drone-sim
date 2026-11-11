@@ -70,6 +70,10 @@ class FrameConfig:
     # For a custom layout it is derived from the motor positions.
     motor_spacing_mm: float | None = None
     motors: tuple[MotorPosition, ...] = ()
+    # Rings around the propellers (a Tiny Whoop's ducts, most toy drones' guards). Without
+    # them a spinning prop that touches anything is a prop strike; with them the drone
+    # bounces off, and only a hard impact counts.
+    prop_guards: bool = False
 
     @property
     def motor_count(self) -> int:

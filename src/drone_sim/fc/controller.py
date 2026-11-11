@@ -66,6 +66,16 @@ AIRMODE_START = 0.25  # Betaflight airmode_start_throttle_percent
 RATE_LIMIT_DPS = 1998.0  # Betaflight's cap on a rate setpoint
 GUIDED_TIMEOUT_S = 0.5
 TIP_OVER = "tipping over on touchdown"
+# ArduPilot's crash check (ArduCopter/crash_check.cpp): in a self-levelling mode, leaning
+# over 15 deg and over 30 deg away from the commanded attitude for 2 s, while accelerating
+# under 3 m/s^2 and slower than 10 m/s, is a drone stuck or tumbling: disarm.
+CRASH_CHECK_S = 2.0
+CRASH_ANGLE_ERROR_DEG = 30.0
+CRASH_LEAN_MIN_DEG = 15.0
+CRASH_ACCEL_MAX = 3.0
+CRASH_SPEED_MAX = 10.0
+CRASH_ACCEL_FILTER_HZ = 1.0
+CRASHED = "crash check: 30 deg off the commanded attitude for 2 s"
 V_STILL = 0.1  # m/s: below this the landing detector calls the drone "not moving vertically"
 
 
@@ -275,6 +285,9 @@ class FlightController:
         self.ground_contact = False
         self.airmode = False  # on once the throttle has been raised (see AIRMODE_START)
         self._quiet_t = 0.0  # ACRO: how long the throttle has been down and the drone still
+        self._crash_t = 0.0  # how long the crash check's conditions have held
+        self._accel_f = np.zeros(3)  # filtered acceleration vector, m/s^2
+        self._prev_v: np.ndarray | None = None
         self.disarm_reason = ""
         self._disarm_timer = 0.0
         self._now = 0.0
@@ -312,6 +325,9 @@ class FlightController:
         self.armed = True
         self.airmode = False
         self._quiet_t = 0.0
+        self._crash_t = 0.0
+        self._prev_v = None
+        self._accel_f = np.zeros(3)
         self.spool_start = None
         self.landed = True
         self.auto = None
@@ -358,6 +374,9 @@ class FlightController:
                 self.vz_i = (accel - self.gains.vz_kp * err) / self.gains.vz_ki
         if mode in DIRECT_THROTTLE_MODES:
             self.auto = None
+        self._prev_v = None  # the crash check's acceleration starts afresh in a new mode
+        self._accel_f = np.zeros(3)
+        self._crash_t = 0.0
         if mode is FlightMode.ACRO and self.armed and not self.landed:
             # Already flying: the throttle was up a moment ago in whatever mode, which is
             # when Betaflight's airmode latches. Without it a zero-throttle switch would
@@ -440,6 +459,8 @@ class FlightController:
             yaw_rate_sp = sp.yaw_rate
         if not self.armed:  # auto-disarm happened inside
             return np.zeros(n)
+        if rates is None and self._crash_check(state, roll_sp, pitch_sp, dt):
+            return np.zeros(n)
 
         self.collective = collective
         if spool:
@@ -485,6 +506,43 @@ class FlightController:
             "tilt_sp": None if rates is not None else (roll_sp, pitch_sp),
         }
         return throttle
+
+    def _crash_check(self, state, roll_sp, pitch_sp, dt) -> bool:
+        """ArduPilot's crash check (see CRASH_CHECK_S). True when it disarmed."""
+        v = np.asarray(state.velocity, float)
+        if self._prev_v is not None and dt > 0:
+            # As ArduPilot: low-pass (1 Hz) the acceleration vector, then take its length,
+            # so the estimate's noise averages out instead of adding up.
+            k = dt / (dt + 1.0 / (2 * math.pi * CRASH_ACCEL_FILTER_HZ))
+            self._accel_f += ((v - self._prev_v) / dt - self._accel_f) * k
+        self._prev_v = v.copy()
+        rot = state.rotation
+        lean = math.degrees(math.acos(max(-1.0, min(1.0, rot[2, 2]))))
+        yaw = state.euler[2]
+        cr, sr, cp, sp = (
+            math.cos(roll_sp),
+            math.sin(roll_sp),
+            math.cos(pitch_sp),
+            math.sin(pitch_sp),
+        )
+        cy, sy = math.cos(yaw), math.sin(yaw)
+        z_sp = np.array([cr * sp * cy + sr * sy, cr * sp * sy - sr * cy, cr * cp])
+        error = math.degrees(math.acos(max(-1.0, min(1.0, float(rot[:, 2] @ z_sp)))))
+        if (
+            self.landed
+            or float(np.linalg.norm(self._accel_f)) >= CRASH_ACCEL_MAX
+            or lean <= CRASH_LEAN_MIN_DEG
+            or error <= CRASH_ANGLE_ERROR_DEG
+            or float(np.linalg.norm(v)) >= CRASH_SPEED_MAX
+        ):
+            self._crash_t = 0.0
+            return False
+        self._crash_t += dt
+        if self._crash_t < CRASH_CHECK_S:
+            return False
+        self._crash_t = 0.0
+        self.disarm(CRASHED)
+        return True
 
     def _angle_throttle(self, state, sticks, max_collective, dt):
         # Throttle curve like ArduPilot's Stabilize: centre stick = hover thrust, so the

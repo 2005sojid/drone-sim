@@ -143,3 +143,15 @@ def test_attitude_indicator_shows_pitch_and_bank_the_right_way():
     assert looks_at(0, -20, 0.4, 0.3) == "sky"  # nose up: it moves down
     assert looks_at(30, 0, 0.5, -0.15) == "ground"  # right bank: higher on the right
     assert looks_at(-30, 0, 0.5, -0.15) == "sky"
+
+
+def test_the_cv_picture_goes_away_after_a_mission():
+    from types import SimpleNamespace
+
+    from drone_sim.app.app import CV_INSET_HOLD_S, shows_cv
+
+    assert not shows_cv(None, 5.0)
+    assert shows_cv(SimpleNamespace(done=False, phase_t=0.0), 100.0)  # running
+    ended = SimpleNamespace(done=True, phase_t=10.0)
+    assert shows_cv(ended, 10.0 + CV_INSET_HOLD_S / 2)  # the last frame, briefly
+    assert not shows_cv(ended, 10.0 + CV_INSET_HOLD_S + 0.1)  # then the other camera

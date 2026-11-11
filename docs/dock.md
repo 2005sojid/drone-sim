@@ -45,7 +45,7 @@ the 3S build in a yard (its own dock, built by `design()` for its feet).
 | plates | 28/50 | 42–69 % | 2.9 / 7.1 cm | one polarity only ×22 |
 | funnel | 17/50 | 22–48 % | 3.6 / 10.7 cm | no foot on a contact ×30, tilted ×2 |
 | carpet | 49/50 | 90–100 % | 2.9 / 6.6 cm | one polarity only ×1 |
-| plain floor (smooth tiles) | 0/50 | 0–7 % | — | crashed ×33, never found it ×7, gave up ×6 |
+| plain floor (smooth tiles) | 0/50 | 0–7 % | — | crashed ×50 (drifted into a wall: prop strike) |
 | fan, 0.5 m/s | 49/50 | 90–100 % | 3.8 / 7.6 cm | one polarity only ×1 |
 | fan, 1 m/s | 48/50 | 87–99 % | 4.3 / 7.3 cm | one polarity only ×1, tilted 11° ×1 |
 | friction 0.3 / 0.5 | 50/50, 50/50 | 93–100 % | 3.3 / 7.4 cm | |
@@ -54,7 +54,7 @@ the 3S build in a yard (its own dock, built by `design()` for its feet).
 | VL53L0X (sold locally) instead of VL53L1X | 50/50 | 93–100 % | 3.2 / 7.4 cm | |
 | 3S, grass yard | 49/50 | 90–100 % | 3.2 / 6.2 cm | one polarity only ×1 |
 | 3S, grass yard, strips any heading | 49/50 | 90–100 % | 3.2 / 5.9 cm | one polarity only ×1 |
-| 3S, grass yard, wind 3 m/s | 39/50 | 65–87 % | 5.3 / 17.3 cm | one polarity only ×7, no foot on a contact ×4 |
+| 3S, grass yard, wind 3 m/s | 40/50 | 67–89 % | 5.3 / 17.3 cm | one polarity only ×6, no foot on a contact ×4 |
 | 3S, paving, sun on the rangefinder | 50/50 | 93–100 % | 3.0 / 5.0 cm | |
 
 No landing in these 850 shorted the supply (a foot across a gap).

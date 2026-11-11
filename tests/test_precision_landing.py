@@ -169,3 +169,16 @@ def test_a_link_stall_does_not_deliver_a_burst_of_old_frames():
         assert per_window.max() <= 2
     finally:
         pipe.close()
+
+
+def test_a_crash_check_disarm_is_a_crash_not_a_landing():
+    from drone_sim.fc.controller import CRASHED
+
+    v = Vehicle("esp32_mini", sensors="ideal", seed=1)
+
+    def wedged(m):  # stuck on something on the way: ArduPilot's crash check fires
+        if m.phase is Phase.GOTO and v.armed:
+            v.fc.disarm(CRASHED)
+
+    r = run_landing(v, seed=1, on_step=wedged, max_time=60.0)
+    assert r.phase is Phase.CRASHED, r.log

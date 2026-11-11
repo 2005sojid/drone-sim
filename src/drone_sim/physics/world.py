@@ -150,6 +150,14 @@ class DroneSim:
         self.drone_geoms = {
             g for g in range(self.model.ngeom) if self.model.geom_bodyid[g] == self.body_id
         }
+        geom = mujoco.mjtObj.mjOBJ_GEOM  # prop geom -> its motor
+        self.prop_geoms = {
+            mujoco.mj_name2id(self.model, geom, f"prop{i}"): i for i in range(self.n)
+        }
+        self.prop_guards = cfg.frame.prop_guards
+        # Spinning: 5 % of the hover speed. Ground idle is 9-18 % of it on the shipped
+        # profiles, and a prop at idle on the ground strikes it too.
+        self._spin_omega = 0.05 * math.sqrt(cfg.mass_kg * 9.81 / self.n / self.rotors.kt)
 
         hx, hy, hz = self.airframe.body_half
         # Drag areas: body box plus a share of the rotor discs (blade flapping / disc drag).
@@ -353,6 +361,20 @@ class DroneSim:
                 return True
         return False
 
+    def _prop_strike(self) -> bool:
+        """An unguarded prop that is spinning touches something outside the drone."""
+        if self.prop_guards:
+            return False
+        d = self.data
+        for i in range(d.ncon):
+            c = d.contact[i]
+            for prop, other in ((c.geom1, c.geom2), (c.geom2, c.geom1)):
+                motor = self.prop_geoms.get(prop)
+                spinning = motor is not None and self.omega[motor] > self._spin_omega
+                if spinning and other not in self.drone_geoms:
+                    return True
+        return False
+
     def _check_crash(self) -> None:
         touching = self._touching()
         if self.crashed:
@@ -360,6 +382,8 @@ class DroneSim:
             return
         if touching and not self._in_contact and self._prev_speed > CRASH_SPEED_MPS:
             self._crash(f"impact at {self._prev_speed:.1f} m/s")
+        elif touching and self._prop_strike():
+            self._crash("prop strike")
         R = self.data.xmat[self.body_id].reshape(3, 3)
         if touching and R[2, 2] < 0.0:
             self._flipped_for += self.dt

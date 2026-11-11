@@ -211,10 +211,13 @@ def _drone_xml(
         )
         pz = arm_r + af.motor_height + 0.002
         prop_rgba = "0.95 0.35 0.25 0.35" if front else "0.85 0.85 0.9 0.30"
+        # The disc the blades sweep collides (a guard ring a little wider when fitted), so
+        # a prop cannot pass through a wall or a ceiling; touching one is a prop strike.
+        guard = 1.08 if cfg.frame.prop_guards else 1.0
         parts.append(
             f'<geom name="prop{i}" type="cylinder" pos="{x:.5g} {y:.5g} {pz:.5g}" '
-            f'size="{cfg.propeller.diameter / 2:.5g} 0.0008" rgba="{prop_rgba}" '
-            'contype="0" conaffinity="0" group="1"/>'
+            f'size="{guard * cfg.propeller.diameter / 2:.5g} 0.0008" rgba="{prop_rgba}" '
+            'group="1"/>'
         )
 
     legs, top, bottom, leg_r = leg_geometry(af)

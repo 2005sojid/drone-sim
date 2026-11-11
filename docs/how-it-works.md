@@ -145,7 +145,14 @@ value for you.
 with the ground, the gates, posts, trees and buildings. We apply the rotor thrusts and
 torques as an external wrench every step.
 
-A crash is touching anything faster than 3.5 m/s, or lying upside down for half a second.
+A crash is one of:
+- touching anything faster than 3.5 m/s;
+- lying upside down for half a second;
+- a **prop strike**: a spinning prop touches anything, a wall or a ceiling however slowly.
+  The discs the blades sweep are part of the collision shape, so a prop cannot pass
+  through a wall. With `frame.prop_guards: true` (a Tiny Whoop's ducts, a toy's guards)
+  the ring bounces off instead, and only a hard impact counts.
+
 The motors stop and the FC refuses to arm until you reset.
 
 ## 6. Flight controller
@@ -198,6 +205,11 @@ ACRO:     sticks ─→ desired rate (Betaflight Actual) ─┘
 - **Arming checks.** Not crashed, roughly level, throttle low in `ANGLE` and `ACRO`, not
   rebooting after a brownout, and (with the radio modelled) a signal with no failsafe
   pending.
+- **Crash check**, ArduPilot's (`crash_check.cpp`): in `ANGLE`, `ALT_HOLD` and `GUIDED`,
+  leaning over 15° and over 30° away from the commanded attitude for 2 s, while
+  accelerating under 3 m/s² and slower than 10 m/s, disarms. That is a drone wedged in a
+  gap or caught on something; a hard manoeuvre is off by that much only briefly. Not in
+  `ACRO`, as in ArduPilot.
 - **`ACRO`** needs only the gyro. The sticks are the rate setpoint, by Betaflight's
   `applyActualRates`: `rate = s·centre + (max − centre)·|s|·(s⁵·expo + s·(1 − expo))`,
   with Betaflight's defaults centre 70 °/s, max 670 °/s, expo 0, per axis in
