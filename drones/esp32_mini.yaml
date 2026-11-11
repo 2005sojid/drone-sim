@@ -90,4 +90,5 @@ fc:
   max_descent_mps: 1.0
   takeoff_altitude_m: 1.0
   land_speed_mps: 0.4
+  loiter_speed_mps: 1.5        # LOITER at full stick: a room, not a field
   idle_throttle: 0.08

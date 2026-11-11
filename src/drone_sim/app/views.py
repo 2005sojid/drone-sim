@@ -4,6 +4,8 @@ chase  third-person camera behind the drone, follows its heading smoothly
 fpv    the drone's own camera (mount, tilt and field of view from the profile)
 pilot  standing next to the home pad looking at the drone: line-of-sight flying, the way
        a beginner flies a real drone
+down   the downward (landing) camera, if the drone has one: the scene as rendered, before
+       the camera model's blur, noise and compression (the CV input shows those)
 """
 
 from __future__ import annotations
@@ -13,11 +15,12 @@ import math
 import mujoco
 import numpy as np
 
-from drone_sim.physics.scene import FPV_CAMERA
+from drone_sim.physics.scene import DOWN_CAMERA, FPV_CAMERA
 from drone_sim.physics.world import DroneState
 from drone_sim.sensors.camera import close_renderer, open_renderer
 
-VIEWS = ("chase", "fpv", "pilot")
+VIEWS = ("chase", "fpv", "pilot")  # the main view (C)
+ONBOARD = {"fpv": FPV_CAMERA, "down": DOWN_CAMERA}  # views from a camera on the drone
 PROP_GROUP = 1
 
 
@@ -91,8 +94,8 @@ class ViewRenderer:
         self.cam.elevation = math.degrees(math.asin(np.clip(v[2] / max(dist, 1e-6), -1, 1)))
 
     def render(self, data: mujoco.MjData, view: str, state: DroneState, dt: float) -> np.ndarray:
-        if view == "fpv":
-            self.renderer.update_scene(data, camera=FPV_CAMERA, scene_option=self.fpv_option)
+        if view in ONBOARD:
+            self.renderer.update_scene(data, camera=ONBOARD[view], scene_option=self.fpv_option)
         else:
             if view == "chase":
                 self._chase(state, dt)

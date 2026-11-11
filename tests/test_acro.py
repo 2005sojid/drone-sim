@@ -154,7 +154,7 @@ def test_switching_to_acro_in_the_air_starts_the_throttle_at_hover():
 def test_the_mode_switch_puts_acro_only_where_it_is_set():
     from drone_sim.input.joystick import RcMap
 
-    assert mode_from_switch(1.0) is FlightMode.ALT_HOLD  # default: up is not ACRO
+    assert mode_from_switch(1.0) is FlightMode.LOITER  # default: up is a hold, not ACRO
     m = RcMap(modes=["angle", "alt_hold", "acro"])
     assert mode_from_switch(1.0, m.modes) is FlightMode.ACRO
     assert mode_from_switch(0.0, m.modes) is FlightMode.ALT_HOLD
@@ -170,7 +170,7 @@ def test_the_shipped_rc_maps_load(name):
 
     m = RcMap.load(PROFILES_DIR.parent / "configs" / name)
     assert (m.roll, m.pitch, m.throttle, m.yaw) == (0, 1, 2, 3)
-    assert m.modes[2] == ("ACRO" if "fsi6" in name else "ALT_HOLD")
+    assert m.modes[2] == ("ACRO" if "fsi6" in name else "LOITER")
 
 
 def test_below_the_airmode_throttle_the_drone_is_still_flying():

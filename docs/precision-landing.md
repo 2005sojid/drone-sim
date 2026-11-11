@@ -14,7 +14,8 @@ drone-sim land quad450_jetson --headless --runs 20 --wind 5   # statistics
 drone-sim fly                                     # fly manually, press G for the autopilot
 ```
 
-Any stick movement during the mission hands control back to you (`ALT_HOLD`).
+Any stick movement during the mission hands control back to you (`LOITER`: the drone
+brakes and holds its spot; `ALT_HOLD` on a drone without GPS or optical flow).
 
 The same mission lands on a plain helipad with a classical or a learned detector
 (`--detector classic-edges`, `--detector yolo-pico`, your own `.onnx`), and `--cv-on` moves

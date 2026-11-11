@@ -93,6 +93,11 @@ class Vehicle:
         return self._estimate
 
     @property
+    def fc_sticks(self) -> Sticks:
+        """The sticks as the flight controller has them: through the radio, if modelled."""
+        return self._fc_sticks
+
+    @property
     def armed(self) -> bool:
         return self.fc.armed
 
@@ -142,8 +147,8 @@ class Vehicle:
         self.fc.set_mode(mode, self._estimate)
 
     def cycle_mode(self) -> None:
-        """Pilot mode switch: cycles the self-levelling manual modes. ACRO is never one
-        button press away by accident: it has its own key / switch position."""
+        """Pilot mode switch: cycles the self-levelling modes (ANGLE, ALT_HOLD, LOITER).
+        ACRO is never one button press away by accident: it has its own key / switch."""
         modes = [
             m for m in PILOT_MODES if m in self.fc.available_modes and m is not FlightMode.ACRO
         ]

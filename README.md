@@ -7,7 +7,7 @@
 A hardware-agnostic quadcopter simulator: motors, propellers, battery and onboard computer
 are parameters, not assumptions. The physics follows from the parts you pick.
 
-[Русская версия](README.ru.md) · [Drone constructor](docs/constructor.md) · [How it works](docs/how-it-works.md) · [Precision landing](docs/precision-landing.md) · [Vision: classical vs YOLO](docs/vision.md) · [Choosing hardware](docs/hardware.md) · [Hardware matrix](docs/hardware-matrix.md) · [Charging dock](docs/dock.md) · [Your own room](docs/real-world.md) · [Worlds for CV](docs/worlds.md) · [Buying the hardware](docs/hardware-sourcing.md) · [How real are the numbers](docs/validation.md) · [Performance & laptops](docs/performance.md)
+[Русская версия](README.ru.md) · [Drone constructor](docs/constructor.md) · [How it works](docs/how-it-works.md) · [Precision landing](docs/precision-landing.md) · [Vision: classical vs YOLO](docs/vision.md) · [Choosing hardware](docs/hardware.md) · [Hardware matrix](docs/hardware-matrix.md) · [Charging dock](docs/dock.md) · [Your own room](docs/real-world.md) · [Worlds for CV](docs/worlds.md) · [Buying the hardware](docs/hardware-sourcing.md) · [How real are the numbers](docs/validation.md) · [Performance & laptops](docs/performance.md) · [Other simulators, what is missing](docs/alternatives.md)
 
 ![demo flight](docs/media/demo.gif)
 
@@ -36,7 +36,8 @@ a Pixhawk, an F405 board or an ESP32.
   tests of their motors and props: [how close they are](docs/propulsion-validation.md).
   Rigid body and contacts by [MuJoCo](https://mujoco.org).
 - **Built-in flight controller** with the same cascade as Betaflight / PX4 / ArduPilot
-  (angle → rate → torque → mixer). Modes `ANGLE`, `ALT_HOLD`, `ACRO` (Betaflight
+  (angle → rate → torque → mixer). Modes `LOITER` (stick = speed, let go = brake and
+  hold the spot, as ArduPilot's Loiter or a DJI), `ALT_HOLD`, `ANGLE`, `ACRO` (Betaflight
   "Actual" rates and airmode) and `GUIDED` (velocity setpoints from a companion computer).
   Auto takeoff and landing, PX4-style landing detector with a ground-contact stage,
   arming checks, crash detection. Gains are derived from the airframe, so any sensible
@@ -67,13 +68,16 @@ a Pixhawk, an F405 board or an ESP32.
 - **Worlds for checking the CV:** a furnished house and a scanned apartment, rooms and
   yards with photographed floors, each under several lights (day, evening, night; noon,
   overcast, low sun, dusk), with the camera's auto exposure. The marker detection is scored
-  in all of them, and you can fly and dock there. [Worlds](docs/worlds.md).
+  in all of them. Flying there, a charging dock with its ArUco markers stands on the
+  floor and `G` lands on it. [Worlds](docs/worlds.md).
 - **Fly it** with the keyboard, any gamepad, or a **real RC transmitter over USB**
   (EdgeTX/OpenTX radios appear as joysticks; a FlySky FS-i6 through an ESP32-S3 dongle:
   [firmware/ibus_usb_dongle](firmware/ibus_usb_dongle/README.md)). Learn on the same radio
   you will fly.
 - **Three views:** chase camera, the drone's own FPV camera (mount, tilt, FOV and
-  resolution from the profile), and a line-of-sight pilot view from the ground.
+  resolution from the profile), and a line-of-sight pilot view from the ground (`C`).
+  A small picture (`V`) shows another camera, the down camera, or during a mission the
+  frame exactly as the CV code received it.
 - **HUD** in the style of a glass cockpit: quiet dark cards around the edges, the 3D view
   free in the middle. It shows altitude, climb rate, speed, an attitude indicator with a
   bank scale and a heading tape, wind relative to the nose, battery (voltage, current,
@@ -100,7 +104,7 @@ a Pixhawk, an F405 board or an ESP32.
   [Details and accuracy](docs/constructor.md).
 - **Any rotor layout:** quad, hexa, octo (X or +) or your own motor positions; the mixer
   is checked for controllability.
-- Runs natively on **Windows**, Linux and macOS. 550+ tests.
+- Runs natively on **Windows**, Linux and macOS. 600+ tests.
 
 <table>
 <tr>
@@ -109,6 +113,9 @@ a Pixhawk, an F405 board or an ESP32.
 </tr>
 <tr>
 <td colspan="2"><img src="docs/media/precision_landing.png" alt="precision landing: CV panel and the camera image as the CV code receives it"></td>
+</tr>
+<tr>
+<td colspan="2"><img src="docs/media/house_dock.gif" alt="G in the house: the micro lands on its charging dock by the ArUco markers"></td>
 </tr>
 </table>
 
@@ -124,14 +131,16 @@ drone-sim fly                     # default: 5" quad with a Raspberry Pi 5 + Hai
 ```
 
 Press **T** to take off, fly with **W/A/S/D + arrows**, press **L** to land. Press **G**
-and the drone finds the marker and lands on it by itself.
+and the drone finds the marker and lands on it by itself. It starts in `LOITER`: let go of
+the arrows and it stops and hangs where it is.
 
 ```text
 drone-sim fly esp32_mini              # another profile
 drone-sim fly my_drone.yaml           # your own profile
+drone-sim fly --mode althold          # holds height only: let go and it coasts on
 drone-sim fly --mode angle            # self-levelling, manual throttle
 drone-sim fly --mode acro             # rates, nothing levels the drone (Betaflight-like)
-drone-sim fly --world house --light evening   # a furnished house, curtains drawn
+drone-sim fly --world house --light evening   # a furnished house, curtains drawn; G: dock
 drone-sim fly --input rc              # USB RC transmitter
 drone-sim fly --view fpv              # start in the onboard camera
 drone-sim info quad450_jetson         # will it fly, for how long?
@@ -155,9 +164,10 @@ drone-sim fly --headless --script demo --record demo.gif
 | `Shift` | | precision (half stick) |
 | `Enter` | `A` | arm / disarm |
 | `T` / `L` | `Y` / `B` | auto takeoff / auto land |
-| `M`, `1`, `2`, `3` | `X`, left stick press | next mode (`ANGLE` ↔ `ALT_HOLD`), `ANGLE`, `ALT_HOLD`, `ACRO` |
+| `M`, `1`–`4` | `X`, left stick press | next mode (`ANGLE` → `ALT_HOLD` → `LOITER`), `ANGLE`, `ALT_HOLD`, `ACRO`, `LOITER` |
 | `F` | | radio test: no signal for 2 s (failsafe) |
-| `C` | `RB` | chase → FPV → pilot view |
+| `C` | `RB` | main view: chase → FPV → pilot |
+| `V` | | small picture: auto → FPV → chase → pilot → down camera → off |
 | `G` | `LB` | precision landing on the marker (any stick: take over) |
 | `R` | `Back` | reset |
 | `Tab` | | HUD: full, minimal, off |
@@ -165,12 +175,17 @@ drone-sim fly --headless --script demo --record demo.gif
 | `P`, `H`, `Esc` | `Start` | pause, help, quit |
 
 **RC transmitter:** the default map is AETR (CH1 roll, CH2 pitch, CH3 throttle, CH4 yaw),
-CH5 arm switch, CH6 mode switch (low = `ANGLE`, middle and high = `ALT_HOLD`; `modes:` in
-the map puts `ACRO` on a position). Different radio? Run `drone-sim joystick`, then pass a
+CH5 arm switch, CH6 mode switch (low = `ANGLE`, middle = `ALT_HOLD`, high = `LOITER`, or
+`ALT_HOLD` on a drone without GPS or flow; `modes:` in the map puts `ACRO` on a position). Different radio? Run `drone-sim joystick`, then pass a
 map: `drone-sim fly --input rc --rc-map configs/rc_edgetx.yaml`.
 
-**Modes:** in `ALT_HOLD` (default) the throttle stick sets climb rate and the drone holds
-its height when the stick is centred. In `ANGLE` the throttle stick sets thrust (centre =
+**Modes:** in `LOITER` (the default when the drone has GPS or optical flow) the sticks set
+the speed over the ground (5 m/s at full stick, 1.5 m/s on `esp32_mini`: `fc.loiter_speed_mps`),
+let go and the drone brakes and holds its spot, in the wind too; with optical flow the
+spot slowly drifts, as on a real drone. In `ALT_HOLD` the throttle stick sets climb rate
+and the drone holds its height when the stick is centred, but nothing holds it in place:
+let go of the arrows and it levels out and coasts on (a 34 g micro at full stick reaches
+7 m/s in 2 s and coasts ~20 m). In `ANGLE` the throttle stick sets thrust (centre =
 hover), as in ArduPilot's Stabilize: you manage height yourself. In `ACRO` the sticks set
 rotation rates (70 °/s at the centre, 670 °/s at full stick: Betaflight's defaults, set
 per profile in `fc.acro_rates`), nothing levels the drone, and the throttle stick sets the
@@ -250,7 +265,7 @@ profile and the estimates are replaced by your numbers:
       │                 keyboard · gamepad · RC · script    │  sensors/camera.py
       ▼                            │ sticks + commands      │
  ┌──────── Vehicle  (arm, takeoff, land, modes, sticks, velocity, state / estimate) ────────┐
- │  FlightController: ANGLE / ALT_HOLD / GUIDED → attitude → rate → torque → Mixer          │
+ │  FlightController: LOITER / ALT_HOLD / ANGLE / ACRO / GUIDED → attitude → rate → Mixer   │
  │  StateEstimator: GPS / flow / baro / rangefinder / attitude errors  (the FC sees this)   │
  │  DroneSim: motor + ESC + prop · battery · heat · inflow · airspeed drag · wind · crashes │
  │            MuJoCo rigid body + contacts + offscreen rendering                            │
@@ -303,7 +318,7 @@ Details, equations and design choices: [docs/how-it-works.md](docs/how-it-works.
 ```powershell
 pip install -e ".[dev]"
 git config core.hooksPath .githooks   # once: run the checks before every push
-python scripts/check.py                # lint, format, 550+ tests, a smoke landing (~5 min)
+python scripts/check.py                # lint, format, 600+ tests, a smoke landing (~5 min)
 python scripts/check.py --quick        # lint and format only
 ```
 

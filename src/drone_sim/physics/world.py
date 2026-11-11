@@ -34,6 +34,9 @@ VRS_FLUCTUATION = 0.15  # and how much it flickers, per rotor (1 sigma)
 VRS_NOISE_TAU_S = 0.15
 BATTERY_WARN_C = (60.0, 75.0)
 BROWNOUT = "flight controller brownout reset"
+# Rotor (blade-flapping) drag: horizontal force per newton of thrust per m/s. 0.03 makes a
+# hovering quad lose ~30 % of its drift speed per second, as real ones do.
+ROTOR_DRAG = 0.03
 
 
 @dataclass
@@ -169,9 +172,7 @@ class DroneSim:
                 1.10 * (4 * hx * hy) + 0.35 * disc,
             ]
         )
-        # Rotor (blade-flapping) drag: horizontal force per newton of thrust per m/s.
-        # 0.03 makes a hovering quad lose ~30 % of its drift speed per second, as real ones do.
-        self._rotor_drag = 0.03
+        self._rotor_drag = ROTOR_DRAG
         self.reset()
 
     # ---- lifecycle ---------------------------------------------------------------------

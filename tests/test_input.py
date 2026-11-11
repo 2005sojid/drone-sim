@@ -66,7 +66,7 @@ def test_rc_default_map_and_arm_switch():
     sticks, cmds = rc.read(0.02, ALT)
     assert sticks.roll == pytest.approx(0.5, abs=0.02)
     assert sticks.throttle == pytest.approx(0.0)
-    assert cmds == [Command.MODE_ALT_HOLD]  # first read reports the mode switch position
+    assert cmds == [Command.MODE_LOITER]  # first read reports the switch: high = LOITER
     js.axes[4] = 1.0  # flip the arm switch
     js.axes[2] = 0.0
     sticks, cmds = rc.read(0.02, ALT)

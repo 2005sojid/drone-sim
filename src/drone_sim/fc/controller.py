@@ -13,6 +13,11 @@ ANGLE     the sticks set the tilt angle, the throttle stick sets thrust directly
           you manage height yourself, like in ArduPilot's Stabilize mode.
 ALT_HOLD  like ANGLE, but the throttle stick sets climb/descent speed and the drone
           holds its height when the stick is centred. Easiest mode for a beginner.
+LOITER    the sticks set the speed over the ground (full stick = fc.loiter_speed_mps), the
+          throttle stick climbs and descends as in ALT_HOLD. Let go and the drone brakes
+          and holds its position, against the wind too, like ArduPilot's Loiter, PX4's
+          Position mode, a DJI or a Tello. Needs GPS or optical flow; with flow the held
+          position drifts as the flow's dead reckoning does.
 GUIDED    a companion computer sends velocity setpoints (like PX4 OFFBOARD or ArduPilot
           GUIDED). If they stop arriving for 0.5 s the drone holds still.
 ACRO      the sticks set rotation rates (Betaflight "Actual" rates, its defaults: 70 deg/s
@@ -40,7 +45,7 @@ from drone_sim.fastmath import clamp, clip, cross3
 from drone_sim.fc.mixer import Mixer
 from drone_sim.physics.airframe import Airframe
 from drone_sim.physics.propulsion import RotorModel
-from drone_sim.physics.world import DroneState
+from drone_sim.physics.world import ROTOR_DRAG, DroneState
 
 THROTTLE_DEADBAND = 0.10  # around centre stick in ALT_HOLD
 
@@ -57,9 +62,16 @@ class FlightMode(StrEnum):
     ALT_HOLD = "ALT_HOLD"
     GUIDED = "GUIDED"
     ACRO = "ACRO"
+    LOITER = "LOITER"
 
 
-PILOT_MODES = (FlightMode.ANGLE, FlightMode.ALT_HOLD, FlightMode.ACRO)
+PILOT_MODES = (FlightMode.ANGLE, FlightMode.ALT_HOLD, FlightMode.LOITER, FlightMode.ACRO)
+# Modes with the climb-rate loop (the throttle stick, or the computer, sets a climb rate).
+CLIMB_RATE_MODES = (FlightMode.ALT_HOLD, FlightMode.LOITER, FlightMode.GUIDED)
+# LOITER: the stick inside this is "let go" (a gamepad's stick never rests at exactly 0).
+LOITER_DEADBAND = 0.05
+LOITER_POS_KP = 1.0  # 1/s: position error -> speed, ArduPilot's PSC_POSXY_P
+LOITER_LEASH_M = 0.5  # the spot runs at most this far ahead of the drone (a wall, a gust)
 # Modes whose throttle stick sets the motors' power directly (no climb-rate loop).
 DIRECT_THROTTLE_MODES = (FlightMode.ANGLE, FlightMode.ACRO)
 AIRMODE_START = 0.25  # Betaflight airmode_start_throttle_percent
@@ -245,7 +257,7 @@ class FlightController:
         if has_altitude:
             self.available_modes += (FlightMode.ALT_HOLD,)
             if s.velocity_source != "none":
-                self.available_modes += (FlightMode.GUIDED,)
+                self.available_modes += (FlightMode.LOITER, FlightMode.GUIDED)
         self.available_modes += (FlightMode.ACRO,)  # the gyro is enough
         self.mode = FlightMode.ALT_HOLD if has_altitude else FlightMode.ANGLE
         self.reset()
@@ -280,6 +292,8 @@ class FlightController:
         self.vel_i = np.zeros(2)
         self.guided_sp = VelocitySetpoint()
         self._guided_timed_out = False
+        self.loiter_v = np.zeros(2)  # LOITER: the speed setpoint, following the sticks
+        self.loiter_pos: np.ndarray | None = None  # LOITER: the spot it flies to / holds
         self._landed_timer = 0.0
         self._descend_t = 0.0
         self.ground_contact = False
@@ -353,21 +367,37 @@ class FlightController:
             need = (
                 "a barometer or rangefinder"
                 if mode is FlightMode.ALT_HOLD
-                else ("an altitude sensor and GPS or optical flow")
+                else "an altitude sensor and GPS or optical flow"
             )
             self.say(f"no {mode.value}: needs {need}")
             return
+        # The velocity integrator holds the wind (and, in GUIDED, the drag at the speed it
+        # flies; LOITER feeds that forward instead). Between the two it carries over, the
+        # drag moved in or out of it, so neither the wind estimate is lost nor the drag
+        # counted twice.
+        drag_i = ROTOR_DRAG * G * np.asarray(state.velocity[:2], float) / self.gains.vel_ki
         if mode is FlightMode.GUIDED:
-            self.vel_i[:] = 0.0
+            if self.mode is FlightMode.LOITER:
+                self.vel_i = self.vel_i + drag_i
+            else:
+                self.vel_i[:] = 0.0
             self.guided_sp = VelocitySetpoint(time=state.time)
             self._guided_timed_out = False
-        climb_rate_loop = (FlightMode.ALT_HOLD, FlightMode.GUIDED)
-        if mode in climb_rate_loop:
+        if mode is FlightMode.LOITER:
+            # Start from the speed it is flying at and brake from there, as ArduPilot's
+            # Loiter does.
+            self.loiter_v = np.array(state.velocity[:2], float)
+            self.loiter_pos = None
+            if self.mode is FlightMode.GUIDED:
+                self.vel_i = self.vel_i - drag_i
+            else:
+                self.vel_i[:] = 0.0
+        if mode in CLIMB_RATE_MODES:
             self.z_target = state.position[2]
-            if self.mode not in climb_rate_loop and self.gains.vz_ki:
+            if self.mode not in CLIMB_RATE_MODES and self.gains.vz_ki:
                 # Bumpless transfer from ANGLE: choose the integrator so that the first
                 # command (setpoint 0, so error = -vz) gives the thrust we have now.
-                # Between ALT_HOLD and GUIDED the loop is the same: keep its integrator.
+                # Between ALT_HOLD, LOITER and GUIDED the loop is the same: keep it.
                 tilt = max(state.rotation[2, 2], 0.6)
                 accel = self.collective * tilt / self.hover_mass - G
                 err = -float(state.velocity[2])
@@ -396,7 +426,7 @@ class FlightController:
         if FlightMode.ALT_HOLD not in self.available_modes:
             self.say("no auto takeoff without an altitude sensor: fly in ANGLE")
             return
-        if self.mode is not FlightMode.ALT_HOLD:
+        if self.mode not in (FlightMode.ALT_HOLD, FlightMode.LOITER):
             self.set_mode(FlightMode.ALT_HOLD, state)
         if not self.armed and not self.arm(state, sticks):
             return
@@ -412,7 +442,7 @@ class FlightController:
         if FlightMode.ALT_HOLD not in self.available_modes:
             self.say("no auto landing without an altitude sensor")
             return
-        if self.mode is not FlightMode.ALT_HOLD:
+        if self.mode not in (FlightMode.ALT_HOLD, FlightMode.LOITER):
             self.set_mode(FlightMode.ALT_HOLD, state)
         self.auto = "land"
         self.say("landing")
@@ -448,6 +478,15 @@ class FlightController:
             collective, spool = self._angle_throttle(state, sticks, max_collective, dt)
         elif self.mode is FlightMode.ALT_HOLD:
             collective, spool = self._alt_hold(state, sticks, max_collective, dt)
+        elif self.mode is FlightMode.LOITER and self._flow_blind(state):
+            # Optical flow is scaled by the rangefinder's height: above its reach the
+            # speed is a guess, and ArduPilot drops out of Loiter too.
+            self.set_mode(FlightMode.ALT_HOLD, state)
+            self.say("LOITER: no flow above the rangefinder's range, ALT_HOLD")
+            collective, spool = self._alt_hold(state, sticks, max_collective, dt)
+        elif self.mode is FlightMode.LOITER:
+            collective, spool = self._alt_hold(state, sticks, max_collective, dt)
+            roll_sp, pitch_sp = self._loiter(state, sticks, dt, flying=not spool)
         else:
             sp = self._guided_setpoint(state)
             collective, spool = self._vertical(state, sp.vz, max_collective, dt, guided=True)
@@ -713,6 +752,70 @@ class FlightController:
             -sticks.yaw * math.radians(lim.max_yaw_rate_dps),
         )
 
+    def _flow_blind(self, state) -> bool:
+        s = self.cfg.sensors
+        return s.velocity_source == "flow" and state.altitude > s.rangefinder_max_m
+
+    def _loiter(self, state, sticks: Sticks, dt: float, flying: bool):
+        """LOITER: sticks -> a speed over the ground; let go -> brake and hold the spot.
+
+        As ArduPilot's Loiter: the sticks move a target spot at a speed that follows them
+        at most ``loiter_accel_mps2`` (its LOIT_BRK_ACCEL is 2.5 m/s^2), so letting go is
+        a firm stop, not a jolt. The drone flies that speed (with the acceleration as a
+        feed-forward) plus a pull towards the spot, so it stops where the spot stops
+        instead of overshooting and coming back. The spot stays within a leash of the
+        drone: a wall or a gust does not wind it up. Positions are the estimate's: with
+        optical flow the held spot drifts with the flow's dead reckoning, as on a real
+        drone."""
+        lim = self.limits
+        here = np.array(state.position[:2], float)
+        if not flying or self.ground_contact:
+            # On the ground: nothing to hold yet, nothing winds up.
+            self.loiter_v = np.zeros(2)
+            self.loiter_pos = None
+            return 0.0, 0.0
+        if self.loiter_pos is None:
+            self.loiter_pos = here
+        yaw = state.euler[2]
+        fwd = np.array([math.cos(yaw), math.sin(yaw)])
+        right = np.array([math.sin(yaw), -math.cos(yaw)])
+        if max(abs(sticks.roll), abs(sticks.pitch)) > LOITER_DEADBAND:
+            want = lim.loiter_speed_mps * (sticks.pitch * fwd + sticks.roll * right)
+            n = float(np.linalg.norm(want))
+            if n > lim.loiter_speed_mps:  # a diagonal is no faster than straight
+                want *= lim.loiter_speed_mps / n
+        else:
+            want = np.zeros(2)
+        step = want - self.loiter_v
+        n = float(np.linalg.norm(step))
+        dv = lim.loiter_accel_mps2 * dt
+        if n > dv:
+            step *= dv / n
+        self.loiter_v = self.loiter_v + step
+        self.loiter_pos = self.loiter_pos + self.loiter_v * dt
+        err = self.loiter_pos - here
+        n = float(np.linalg.norm(err))
+        leashed = n > LOITER_LEASH_M
+        if leashed:
+            err *= LOITER_LEASH_M / n
+            self.loiter_pos = here + err
+            # Something holds the drone back (a wall, a branch, a gust it cannot beat): as
+            # ArduPilot's position controller does at its limit, the speed it asks for
+            # runs no further ahead of the speed it makes, and the integrator stops
+            # learning, or the drone would lurch off when freed.
+            u = err / LOITER_LEASH_M
+            ahead = float(self.loiter_v @ u) - max(float(state.velocity[:2] @ u), 0.0)
+            if ahead > 0:
+                self.loiter_v = self.loiter_v - ahead * u
+        v_sp = self.loiter_v + LOITER_POS_KP * err
+        accel_ff = step / dt if dt > 0 else np.zeros(2)
+        # The rotor drag of this speed, from the FC's model of the drone (as its gains):
+        # left to the integrator, the drag it learned at speed would still push after a
+        # stop, and the drone would overshoot and creep back.
+        accel_ff = accel_ff + ROTOR_DRAG * G * self.loiter_v
+        sp = VelocitySetpoint(float(v_sp[0]), float(v_sp[1]), time=state.time)
+        return self._velocity_to_tilt(state, sp, dt, active=not leashed, accel_ff=accel_ff)
+
     def _guided_setpoint(self, state) -> VelocitySetpoint:
         sp = self.guided_sp
         if state.time - sp.time > GUIDED_TIMEOUT_S:
@@ -728,7 +831,9 @@ class FlightController:
             return VelocitySetpoint(vz=vz, time=state.time)
         return sp
 
-    def _velocity_to_tilt(self, state, sp: VelocitySetpoint, dt: float, active: bool):
+    def _velocity_to_tilt(
+        self, state, sp: VelocitySetpoint, dt: float, active: bool, accel_ff=None
+    ):
         """Horizontal velocity loop: velocity error -> acceleration -> tilt angles."""
         g = self.gains
         max_tilt = math.radians(self.limits.max_angle_deg)
@@ -736,6 +841,8 @@ class FlightController:
         if active:  # the integrator learns the wind; capped at ~0.35 g
             self.vel_i = clip(self.vel_i + err * dt, -3.5 / g.vel_ki, 3.5 / g.vel_ki)
         accel = g.vel_kp * err + g.vel_ki * self.vel_i
+        if accel_ff is not None:
+            accel = accel + accel_ff
         a_max = G * math.tan(max_tilt)
         norm = float(np.linalg.norm(accel))
         if norm > a_max:

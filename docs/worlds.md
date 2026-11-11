@@ -7,12 +7,21 @@ are textured places under several lights: a furnished house and an apartment (do
 3D scans and models), rooms and yards with photographed floors. The dock's marker detection
 is scored in each of them, and you can fly and run the docking mission there.
 
+Flying in a world (`drone-sim fly --world ...`), the charging dock stands on the open
+floor with its two ArUco markers (a big one to find it from the search height, a small one
+at the landing point), and the drone starts 1.5 m or more from it, both placed by
+`--seed`. Press `G` and the drone flies the same docking landing as `drone-sim dock`:
+it searches for the big marker, aligns with the contacts, lands on the small one, and the
+window then says whether it would charge. `--dock strips|plates|funnel` picks another
+design, `--dock none` leaves the floor empty (then `G` has nothing to find). The small
+picture (`V`) shows the CV input during the landing: the frame as the CV code got it.
+
 ```
 drone-sim world list                       # what there is, licences, downloaded or not
 drone-sim world fetch house apartment      # download and convert (once; ~210 + 150 MB)
 drone-sim world fetch room_wood yard_grass # the photo worlds: a texture each, a few MB
 drone-sim world check                      # marker detection in every world and light
-drone-sim fly esp32_mini --world house --light evening
+drone-sim fly esp32_mini --world house --light evening   # G: land on the dock
 drone-sim dock --world yard_grass --light low_sun --runs 20
 ```
 
@@ -21,6 +30,8 @@ pycollada). Downloads go to `data/` (not in git; set `DRONE_SIM_DATA` to put the
 elsewhere).
 
 ![The house in the evening](media/world_house.png)
+
+![G in the house: the micro finds the dock's big marker, turns to the contacts, lands on the small one and charges; the small picture is the CV input](media/house_dock.gif)
 
 ## The worlds
 

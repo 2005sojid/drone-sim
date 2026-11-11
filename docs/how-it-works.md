@@ -168,6 +168,7 @@ ANGLE:     throttle stick (centre = hover) ────────────�
 ACRO:      throttle stick = motor power (straight line) → total thrust ─┤
 sticks ─→ desired angle ─P→ desired rate ─PI→ angular accel ─→ torque ──┴→ mixer → N throttles
 ACRO:     sticks ─→ desired rate (Betaflight Actual) ─┘
+LOITER:   sticks ─→ speed (≤ 2.5 m/s² change) ─→ moving spot ─P→ + speed ─PI→ accel ─→ angle ─┘
 ```
 
 - **Attitude loop.** The error between the current and desired orientation is computed
@@ -185,7 +186,8 @@ ACRO:     sticks ─→ desired rate (Betaflight Actual) ─┘
   first, then total thrust, then yaw. This is why the drone stays level at full throttle.
 - **Modes follow the sensors.** `ANGLE` always works. `ALT_HOLD`, auto takeoff and auto landing
   need a barometer or a rangefinder (`sensors.baro`, `sensors.rangefinder_max_m`).
-  `GUIDED` also needs GPS or optical flow (`sensors.velocity_source`: gps / flow / none).
+  `LOITER` and `GUIDED` also need GPS or optical flow (`sensors.velocity_source`: gps /
+  flow / none).
   With a rangefinder but no barometer, the height above the rangefinder's range comes from
   the accelerometer alone: its residual bias (0.08 m/s², 1 σ) integrates into a drift that
   grows with t², so the drone sinks or climbs until the rangefinder sees the ground again. A cheap ESP32
@@ -205,7 +207,8 @@ ACRO:     sticks ─→ desired rate (Betaflight Actual) ─┘
 - **Arming checks.** Not crashed, roughly level, throttle low in `ANGLE` and `ACRO`, not
   rebooting after a brownout, and (with the radio modelled) a signal with no failsafe
   pending.
-- **Crash check**, ArduPilot's (`crash_check.cpp`): in `ANGLE`, `ALT_HOLD` and `GUIDED`,
+- **Crash check**, ArduPilot's (`crash_check.cpp`): in `ANGLE`, `ALT_HOLD`, `LOITER` and
+  `GUIDED`,
   leaning over 15° and over 30° away from the commanded attitude for 2 s, while
   accelerating under 3 m/s² and slower than 10 m/s, disarms. That is a drone wedged in a
   gap or caught on something; a hard manoeuvre is off by that much only briefly. Not in
@@ -238,6 +241,32 @@ ACRO:     sticks ─→ desired rate (Betaflight Actual) ─┘
   arriving for 0.5 s, the drone stops and holds its altitude (the PX4 / ArduPilot
   failsafe). Switching between `ALT_HOLD` and `GUIDED` keeps the climb-rate integrator,
   so the drone does not sag when a companion computer takes over.
+- **`LOITER`** is the mode to learn on, as ArduPilot's Loiter, PX4's Position mode, a DJI
+  or a Tello: the sticks set a speed over the ground (full stick = `fc.loiter_speed_mps`:
+  5 m/s by default, 1.5 m/s on the indoor micro), the throttle stick climbs and descends as
+  in `ALT_HOLD`, and let go, the drone brakes and holds its spot, in the wind too.
+  - As in ArduPilot, the sticks move a target spot whose speed follows them at most
+    `fc.loiter_accel_mps2` (2.5 m/s², its `LOIT_BRK_ACCEL`); the drone flies that speed
+    plus a pull towards the spot (1/s, its `PSC_POSXY_P`), so it stops where the spot
+    stops. Flown with ideal sensors and no wind, a stop from full speed overshoots 0.15 m
+    (micro), 0.02 m (5") and 0.07 m (450).
+  - The velocity loop is `GUIDED`'s, its integrator learning the wind (a steady wind leaves
+    no offset), plus the rotor drag of the speed fed forward from the FC's model of the
+    drone. Left to the integrator, the drag it learned at speed pushes on after a stop:
+    the 5" and the 450 then overshoot 0.22 and 0.20 m (the micro 0.07 m: the feed-forward
+    does not help it). Switching between `GUIDED` and `LOITER` carries the integrator over,
+    the drag moved in or out of it: kept as it was, a handover from a mission at 4 m/s
+    overshot 0.4 m.
+  - A leash: the spot stays within 0.5 m of the drone, and while it is at the leash the
+    speed asked for runs no further ahead than the speed made and the integrator stops, as
+    ArduPilot's position controller does at its limits. Held back 3 s at full stick (a
+    wall, a branch), the drone moves 0.7 m when freed (3-6 m with the leash alone, 6-16 m
+    without it).
+  - The spot is held on the estimate: with GPS it wanders with the GPS (~0.3 m in 10 s
+    here), with optical flow it drifts with the flow's dead reckoning, as on a real drone.
+    Above the rangefinder's reach the flow cannot be scaled: the drone drops to `ALT_HOLD`
+    and says so. Without GPS or flow there is no `LOITER`; `drone-sim fly` then starts in
+    `ALT_HOLD`, and the RC switch's `LOITER` position gives `ALT_HOLD`.
 - **The pilot's radio** ([`rc_link.py`](../src/drone_sim/rc_link.py)), in `drone-sim fly`.
   Packets at 130 Hz arrive 15 ms after the sticks moved on average (a FlySky FS-i6S
   measured by Hackaday, 2018: a rough figure), lost ones in bursts. When they stop, the
@@ -320,3 +349,18 @@ MSP connection later means writing one adapter, not rewriting the features.
 - [`app/`](../src/drone_sim/app) renders the scene with MuJoCo's offscreen renderer and
   draws the HUD with pygame. `--headless` runs without a window as fast as possible, which
   is how the demo GIF is recorded.
+- **Main view and small picture.** `C` cycles the main view (chase, FPV, pilot). `V` (or
+  `--inset`) picks the small picture: `auto` shows the other view, and while a mission
+  flies the CV input (the frame as the CV code received it, after the link and the
+  compression, with its detection) for 3 s past its end; or always FPV, chase, pilot,
+  the down camera (the landing camera before its blur, noise and JPEG; drones that have
+  one), or nothing.
+- **A world has a dock.** `fly --world` places the charging dock (`--dock`, `none` for an
+  empty world) with its ArUco markers on the open floor and starts the drone 1.5 m or more
+  away, as `drone-sim dock` does; `G` then flies that docking landing, and once the drone
+  has settled the window says whether it would charge. The floor sets the optical flow's
+  error and the sun the rangefinder's reach, as in the docking runs. The drone starts its
+  own size (arm plus prop) clear of the open floor's edges, and a drone bigger than the
+  micro searches further below the ceiling (0.8 m plus twice its size over 0.1 m [E]): a
+  450 used to start propped on a chair and to hit the ceiling. A mission that cannot arm
+  (not level, no radio) ends `CANCELLED` with the reason, not as a landing.

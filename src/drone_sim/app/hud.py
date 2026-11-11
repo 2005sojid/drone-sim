@@ -29,9 +29,11 @@ HUD_MODES = ("full", "minimal", "off")
 MODE_COLORS = {  # manual = plain, a hold = cyan (selected), the autopilot = magenta
     FlightMode.ANGLE: T.text,
     FlightMode.ALT_HOLD: T.cyan,
+    FlightMode.LOITER: T.cyan,
     FlightMode.GUIDED: T.magenta,
     FlightMode.ACRO: T.amber,  # nothing levels the drone: a warning colour
 }
+HOLD_MODES = (FlightMode.ALT_HOLD, FlightMode.LOITER)  # they show the height they hold
 MISSION_STEPS = ("TAKEOFF", "GOTO", "SEARCH", "ALIGN", "FINAL", "LANDED")
 M = 14  # outer margin
 COL = 292  # side column width
@@ -187,7 +189,7 @@ class Hud:
     def _flight(self, surf, f: HudFrame, top: int) -> None:
         ui, v = self.ui, f.vehicle
         st, fc = v.state, v.fc
-        holding = fc.mode is FlightMode.ALT_HOLD and fc.armed and not fc.landed
+        holding = fc.mode in HOLD_MODES and fc.armed and not fc.landed
         rows = 3 if holding else 2
         rect = pygame.Rect(ui.px(M), top, ui.px(COL), ui.px(2 * 54 + 26 + rows * 25))
         ui.card(surf, rect)

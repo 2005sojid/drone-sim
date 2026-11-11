@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import sys
 import time
@@ -22,6 +23,20 @@ MISSIONS = ("precision-landing",)
 TAKEOVER = 0.3  # stick deflection that hands control back to the pilot
 RC_OUTAGE_S = 2.0  # the F key: the radio goes quiet this long (failsafe practice)
 CV_INSET_HOLD_S = 3.0  # the CV picture stays up this long after a mission ends
+# What the small picture shows (V cycles): "auto" is the other view, or the CV input while a
+# mission flies; "down" is the landing camera (drones that have one).
+INSETS = ("auto", "fpv", "chase", "pilot", "down", "off")
+INSET_TITLES = {"fpv": "FPV camera", "chase": "Chase view", "pilot": "Pilot view",
+                "down": "Down camera"}  # fmt: skip
+
+
+def best_pilot_mode(fc) -> FlightMode:
+    """The easiest mode to fly that the sensors allow: LOITER (stick = speed, let go =
+    hold the spot), else ALT_HOLD, else ANGLE."""
+    for mode in (FlightMode.LOITER, FlightMode.ALT_HOLD):
+        if mode in fc.available_modes:
+            return mode
+    return FlightMode.ANGLE
 
 
 def shows_cv(mission, now: float) -> bool:
@@ -37,10 +52,11 @@ class AppOptions:
     profile: str = "quad5_pi5_hailo"
     input: str = "auto"  # auto | keyboard | gamepad | rc
     rc_map: str | None = None
-    mode: FlightMode = FlightMode.ALT_HOLD
+    mode: FlightMode | None = None  # None: the easiest the sensors allow (best_pilot_mode)
     size: tuple[int, int] | None = None  # None: 85 % of the screen (1280x720 headless)
     quality: str = "auto"  # auto | low | medium | high (window graphics only)
     view: str = "chase"
+    inset: str = "auto"  # the small picture: one of INSETS
     script: str | None = None  # "demo": fly a pre-recorded route
     headless: bool = False  # no window; run as fast as possible (recording, CI)
     duration: float | None = None  # stop after this many simulated seconds
@@ -58,6 +74,9 @@ class AppOptions:
     exit_when_done: bool = False  # close the window once the mission has finished
     world: str | None = None  # fly in a world (worlds/catalog.py) instead of the field
     light: str | None = None  # its light
+    # In a world: the charging dock (dock.py) with its ArUco markers, placed on the open
+    # floor; G lands on it as `drone-sim dock` does. None: an empty world, nothing to find.
+    dock: str | None = "strips_aligned"
     # The pilot's radio between the sticks and the flight controller: delay, losses,
     # failsafe. None: sticks arrive instantly and never fail.
     rc_link: RcLinkConfig | None = field(default_factory=RcLinkConfig)
@@ -96,18 +115,29 @@ class FlightApp:
         self.clock = pygame.time.Clock()
 
         profile, scene = opts.profile, None
+        self.dock = None  # missions.docking.DockSetup when a world has a dock
         if opts.world:
-            import dataclasses
-
             from drone_sim.config import load_profile
+            from drone_sim.missions.docking import dock_setup
+            from drone_sim.physics.room import with_surface_sensors
             from drone_sim.worlds import catalog
 
             place = catalog.place(opts.world, opts.light, opts.seed)
             cfg = load_profile(profile) if isinstance(profile, str) else profile
-            profile = place.with_camera(cfg)
-            x0, x1, y0, y1 = place.bounds
-            scene = dataclasses.replace(place.scene_parts(),
-                                        spawn_xy=((x0 + x1) / 2, (y0 + y1) / 2))  # fmt: skip
+            if opts.dock:
+                # Start clear of the walls and furniture by the drone's own size (props
+                # included): a 450 started at the edge of the open floor sits on a chair.
+                from drone_sim.physics.airframe import Airframe
+
+                af = Airframe.from_config(cfg)
+                margin = af.arm_length + cfg.propeller.diameter / 2
+                self.dock = dock_setup(cfg, opts.dock, place, opts.seed, start_margin_m=margin)
+                profile, scene = self.dock.cfg, self.dock.scene
+            else:  # the floor's flow error and the sun's on the rangefinder, as with a dock
+                profile = with_surface_sensors(place.with_camera(cfg), place, place.rangefinder_sun)
+                x0, x1, y0, y1 = place.bounds
+                scene = dataclasses.replace(place.scene_parts(),
+                                            spawn_xy=((x0 + x1) / 2, (y0 + y1) / 2))  # fmt: skip
         self.vehicle = Vehicle(
             profile,
             wind=opts.wind,
@@ -118,7 +148,7 @@ class FlightApp:
             rc_link=opts.rc_link,
             model_error=opts.model_error,
         )
-        self.vehicle.fc.mode = opts.mode
+        self.vehicle.fc.mode = self._start_mode(opts)
         self.keyboard = KeyboardInput()
         self.sticks_source: InputSource = self._pick_input(opts, detect_devices, RcMap)
         if opts.script == "demo":
@@ -128,6 +158,10 @@ class FlightApp:
 
         self.views = VIEWS
         self.view = opts.view
+        self.insets = tuple(i for i in INSETS if i != "down" or self.vehicle.cfg.down_camera)
+        if opts.inset not in self.insets:
+            raise ValueError(f"unknown small picture '{opts.inset}' (available: {self.insets})")
+        self.inset = opts.inset
         self._view_renderer_cls = ViewRenderer
         self._renderers: dict[str, ViewRenderer] = {}  # "main", "inset"
         self.hud = Hud()
@@ -149,6 +183,9 @@ class FlightApp:
         self.sticks = Sticks(throttle=0.5)
         self.running = True
         self.mission = None  # PrecisionLanding, while running and after it finished
+        self._dock_monitor = None  # dock.DockMonitor while a landing on the dock is judged
+        self._judge_at: float | None = None
+        self.dock_result = None  # dock.DockResult of the last landing on the dock
         self._mission_runs = 0
         self._linger = 0.0
         if opts.mission:
@@ -157,6 +194,18 @@ class FlightApp:
             self._start_mission()
 
     # ---- setup -------------------------------------------------------------------------
+    def _start_mode(self, opts) -> FlightMode:
+        fc = self.vehicle.fc
+        if opts.mode is None:
+            # The demo route was flown with ALT_HOLD's sticks: keep it reproducible.
+            demo = opts.script == "demo" and FlightMode.ALT_HOLD in fc.available_modes
+            return FlightMode.ALT_HOLD if demo else best_pilot_mode(fc)
+        if opts.mode not in fc.available_modes:
+            fallback = best_pilot_mode(fc)
+            print(f"{opts.mode.value} needs sensors this drone lacks: {fallback.value}")
+            return fallback
+        return opts.mode
+
     def _pick_input(self, opts, detect_devices, RcMap) -> InputSource:  # noqa: N803
         if opts.input == "keyboard" or opts.script:
             return self.keyboard
@@ -231,6 +280,11 @@ class FlightApp:
             v.set_mode(FlightMode.ALT_HOLD)
         elif cmd is Command.MODE_ACRO:
             v.set_mode(FlightMode.ACRO)
+        elif cmd is Command.MODE_LOITER:
+            # No GPS or flow: the switch position falls back to ALT_HOLD, not to whatever
+            # mode the drone was in (a beginner flipping "up" expects a hold).
+            loiter = FlightMode.LOITER in v.fc.available_modes
+            v.set_mode(FlightMode.LOITER if loiter else best_pilot_mode(v.fc))
         elif cmd is Command.RC_OUTAGE:
             if v.rc is None:
                 v.fc.say("no radio modelled (--no-rc-link)")
@@ -244,7 +298,10 @@ class FlightApp:
                 self._start_mission()
         elif cmd is Command.RESET:
             self._close_mission()
+            was_guided = v.mode is FlightMode.GUIDED
             v.reset()
+            if was_guided:  # a reset after a mission: the pilot's mode, not ALT_HOLD
+                v.fc.mode = best_pilot_mode(v.fc)
             self.flight_time = 0.0
             self._rtf_samples.clear()  # sim time restarts at 0
             self.rtf = 1.0
@@ -252,6 +309,10 @@ class FlightApp:
                 r.reset_smoothing()
         elif cmd is Command.CAMERA:
             self.view = self.views[(self.views.index(self.view) + 1) % len(self.views)]
+        elif cmd is Command.INSET:
+            self.inset = self.insets[(self.insets.index(self.inset) + 1) % len(self.insets)]
+            what = {"auto": "auto (the other view; the CV input in a mission)", "off": "off"}
+            v.fc.say(f"small picture: {what.get(self.inset, INSET_TITLES.get(self.inset))}")
         elif cmd is Command.PAUSE:
             self.paused = not self.paused
         elif cmd is Command.HUD_MODE:
@@ -296,18 +357,30 @@ class FlightApp:
             return
         self._close_mission()
         seed = self.opts.seed + 100 * self._mission_runs
+        dock = self.dock
+        target = dock.target if dock is not None else None
+        params = dock.params if dock is not None else None
+        if self.opts.world and dock is None:
+            v.fc.say("nothing to land on: this world has no dock (--dock)")
+            return
         try:
-            pipeline = VisionPipeline(v, seed=seed, detector=self.opts.detector)
+            pipeline = VisionPipeline(v, seed=seed, detector=self.opts.detector, target=target)
         except ValueError as exc:
             v.fc.say(str(exc))
             return
         try:
             channel = CommandChannel(v, pipeline.onboard, seed=seed)
-            self.mission = PrecisionLanding(v, pipeline, channel, seed=seed)
+            self.mission = PrecisionLanding(v, pipeline, channel, params, seed=seed)
         except Exception:
             pipeline.close()
             raise
         self._mission_runs += 1
+        if dock is not None:
+            from drone_sim.dock import FOOT_TRAVEL_M, DockMonitor
+
+            self._dock_monitor = DockMonitor(v.sim.model, v.sim.data, dock.dock, FOOT_TRAVEL_M)
+            self._judge_at = None
+            self.dock_result = None
         v.fc.say(f"precision landing: CV {pipeline.where}")
 
     def _stop_mission(self, why: str) -> None:
@@ -316,14 +389,53 @@ class FlightApp:
             return
         m.cancel(why)
         v = self.vehicle
+        mode = best_pilot_mode(v.fc)  # LOITER brakes and holds the spot
         if v.armed:
-            v.set_mode(FlightMode.ALT_HOLD)
-        v.fc.say(f"mission {why}: ALT_HOLD")
+            v.set_mode(mode)
+        v.fc.say(f"mission {why}: {mode.value}")
 
     def _close_mission(self) -> None:
         if self.mission is not None:
             self.mission.vision.close()
             self.mission = None
+        self._dock_monitor = None
+
+    def _mission_step(self) -> None:
+        """One physics step with the mission, in run_landing's order (update, step, then
+        the result is taken the step it ends), and the dock watched every step."""
+        m, v = self.mission, self.vehicle
+        running = m is not None and not m.done
+        if running:
+            m.update()
+        v.step()
+        if running and m.done:
+            m.report()  # taken now: the window flies on, the result must not
+            if v.mode is FlightMode.GUIDED:  # back to the pilot's mode for T, R, sticks
+                v.set_mode(best_pilot_mode(v.fc))
+        self._watch_dock()
+
+    def _watch_dock(self) -> None:
+        """After a landing on the dock: does it charge? Judged as `drone-sim dock` judges
+        it, from MuJoCo's contacts once the drone has settled (SETTLE_S)."""
+        from drone_sim.missions.docking import SETTLE_S
+
+        mon, m, v = self._dock_monitor, self.mission, self.vehicle
+        if mon is None or m is None or self.dock_result is not None:
+            return
+        mon.watch()
+        if not m.done:
+            return
+        if self._judge_at is None:
+            if m.report().error_m is None:  # never touched down
+                self._dock_monitor = None
+                return
+            self._judge_at = v.state.time + SETTLE_S
+        if v.state.time >= self._judge_at:
+            r = mon.result(v.sim.body_id)
+            if v.state.crashed:
+                r = dataclasses.replace(r, charging=False, reason="crashed while settling")
+            self.dock_result = r
+            v.fc.say(("CHARGING: " if r.charging else "not charging: ") + r.reason)
 
     def _pilot_takes_over(self, sticks: Sticks) -> bool:
         return (
@@ -367,10 +479,13 @@ class FlightApp:
 
         m = self.mission
         inset = None
-        if self.hud_mode != "off":
-            inset = self._cv_inset(m) if shows_cv(m, v.state.time) else None
-            if inset is None:
-                inset = self._view_inset("chase" if self.view == "fpv" else "fpv", w, h, dt)
+        if self.hud_mode != "off" and self.inset != "off":
+            if self.inset == "auto":
+                inset = self._cv_inset(m) if shows_cv(m, v.state.time) else None
+                if inset is None:
+                    inset = self._view_inset("chase" if self.view == "fpv" else "fpv", w, h, dt)
+            else:
+                inset = self._view_inset(self.inset, w, h, dt)
         self.hud.draw(
             self.screen,
             HudFrame(
@@ -436,8 +551,9 @@ class FlightApp:
         from drone_sim.app.hud import Inset
 
         v = self.vehicle
-        if view == "fpv":
-            cw, ch = v.cfg.camera.resolution
+        cam = {"fpv": v.cfg.camera, "down": v.cfg.down_camera}.get(view)
+        if cam is not None:
+            cw, ch = cam.resolution
             aspect = cw / ch
         else:
             aspect = 16 / 9
@@ -447,7 +563,7 @@ class FlightApp:
         if self._inset_img is None or key != self._inset_key or self._frame_no % every == 0:
             self._inset_img = self._renderer("inset", iw, ih).render(v.sim.data, view, v.state, dt)
             self._inset_key = key
-        return Inset(image=self._inset_img, title="FPV camera" if view == "fpv" else "Chase view")
+        return Inset(image=self._inset_img, title=INSET_TITLES[view])
 
     def _update_rtf(self, sim_time: float) -> None:
         """Simulated seconds per wall-clock second over the last ~2 s."""
@@ -512,10 +628,9 @@ class FlightApp:
                     n = int(self._sim_accum / v.dt)
                     if n:
                         self._sim_accum -= n * v.dt
-                        if flying_mission:
+                        if flying_mission or self._dock_monitor is not None:
                             for _ in range(n):
-                                m.update()
-                                v.step()
+                                self._mission_step()
                         else:
                             v.step(n)
                         if v.armed and not v.fc.landed:
@@ -531,7 +646,8 @@ class FlightApp:
                 script = self.sticks_source
                 if getattr(script, "finished", False) and opts.duration is None:
                     self.running = False
-                if opts.exit_when_done and m is not None and m.done:
+                judging = self._dock_monitor is not None and self.dock_result is None
+                if opts.exit_when_done and m is not None and m.done and not judging:
                     self._linger += real_dt
                     if self._linger > 2.5:  # show the result for a moment
                         self.running = False
@@ -549,6 +665,9 @@ class FlightApp:
             r.close()
         if self.mission is not None:
             print(self.mission.report().summary())
+        if self.dock_result is not None:
+            r = self.dock_result
+            print(("CHARGING: " if r.charging else "not charging: ") + r.reason)
         self._close_mission()
         self.pg.quit()
 

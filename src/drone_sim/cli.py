@@ -12,6 +12,13 @@ from drone_sim.config import ConfigError, list_profiles, load_profile
 from drone_sim.fc.controller import FlightMode
 
 DEFAULT_PROFILE = "quad5_pi5_hailo"
+FLY_MODES = {
+    "auto": None,
+    "loiter": FlightMode.LOITER,
+    "althold": FlightMode.ALT_HOLD,
+    "angle": FlightMode.ANGLE,
+    "acro": FlightMode.ACRO,
+}
 
 
 def _size(text: str) -> tuple[int, int]:
@@ -73,12 +80,11 @@ def cmd_fly(args: argparse.Namespace) -> int:
         profile=args.profile,
         input=args.input,
         rc_map=args.rc_map,
-        mode={"angle": FlightMode.ANGLE, "acro": FlightMode.ACRO}.get(
-            args.mode, FlightMode.ALT_HOLD
-        ),
+        mode=FLY_MODES[args.mode],
         size=args.size,
         quality=args.quality,
         view=args.view,
+        inset=args.inset,
         script=args.script,
         headless=args.headless,
         duration=args.duration,
@@ -93,11 +99,15 @@ def cmd_fly(args: argparse.Namespace) -> int:
         mission=args.app,
         world=args.world,
         light=args.light,
+        dock=None if args.dock == "none" else (args.dock or "strips_aligned"),
         rc_link=rc_link,
         model_error=model_error,
     )
     if args.light and not args.world:
         print("--light is the light of a --world; add --world (drone-sim world list)")
+        return 2
+    if args.dock and not args.world:
+        print("--dock goes in a --world (the field has its own pads); add --world")
         return 2
     if args.world:
         from drone_sim.worlds import catalog
@@ -150,6 +160,7 @@ def cmd_land(args: argparse.Namespace) -> int:
                 ambient_c=args.temp,
                 mission="precision-landing",
                 detector=args.detector,
+                mode=FlightMode.ALT_HOLD,  # as the headless runs, so the window shows them
                 exit_when_done=True,
                 duration=args.max_time,
             )
@@ -684,8 +695,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     fly.add_argument("--input", choices=["auto", "keyboard", "gamepad", "rc"], default="auto")
     fly.add_argument("--rc-map", help="YAML file with the RC transmitter axis map")
-    fly.add_argument("--mode", choices=["althold", "angle", "acro"], default="althold")
+    fly.add_argument(
+        "--mode",
+        choices=list(FLY_MODES),
+        default="auto",
+        help="auto: LOITER if the drone has GPS or optical flow, else ALT_HOLD, else ANGLE",
+    )
     fly.add_argument("--view", choices=["chase", "fpv", "pilot"], default="chase")
+    fly.add_argument(
+        "--inset",
+        choices=["auto", "fpv", "chase", "pilot", "down", "off"],
+        default="auto",
+        help="the small picture (V in flight): auto = the other view, the CV input in a mission",
+    )
     fly.add_argument(
         "--size", type=_size, help="window size, e.g. 1600x900 (default: 85 %% of screen)"
     )
@@ -708,6 +730,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="fly in a textured world (drone-sim world list): house, apartment...",
     )
     fly.add_argument("--light", default=None, help="with --world: its light (day, night...)")
+    fly.add_argument(
+        "--dock",
+        choices=["strips_aligned", "strips", "plates", "funnel", "none"],
+        default=None,
+        help="with --world: the charging dock with its ArUco markers (G lands on it); "
+        "default strips_aligned",
+    )
     fly.set_defaults(func=cmd_fly)
 
     land = sub.add_parser(

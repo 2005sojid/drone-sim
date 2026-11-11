@@ -90,6 +90,7 @@ MODE_COMMANDS = {
     FlightMode.ANGLE: Command.MODE_ANGLE,
     FlightMode.ALT_HOLD: Command.MODE_ALT_HOLD,
     FlightMode.ACRO: Command.MODE_ACRO,
+    FlightMode.LOITER: Command.MODE_LOITER,
 }
 
 
@@ -105,9 +106,10 @@ class RcMap:
     mode: int | None = 5
     invert: list[str] = field(default_factory=list)  # e.g. ["pitch"]
     deadzone: float = 0.02
-    # The mode switch, low / middle / high. Up is ALT_HOLD unless you put ACRO there: on a
-    # 2-position switch "up" must not drop a beginner into a mode that does not level.
-    modes: list[str] = field(default_factory=lambda: ["ANGLE", "ALT_HOLD", "ALT_HOLD"])
+    # The mode switch, low / middle / high. Up is LOITER (ALT_HOLD on a drone without GPS
+    # or flow) unless you put ACRO there: on a 2-position switch "up" must not drop a
+    # beginner into a mode that does not level.
+    modes: list[str] = field(default_factory=lambda: ["ANGLE", "ALT_HOLD", "LOITER"])
 
     def __post_init__(self) -> None:
         names = [m.value for m in MODE_COMMANDS]
@@ -173,7 +175,7 @@ class RcTransmitterInput(InputSource):
         return sticks, commands
 
 
-def mode_from_switch(value: float, modes=("ANGLE", "ALT_HOLD", "ALT_HOLD")) -> FlightMode:
+def mode_from_switch(value: float, modes=("ANGLE", "ALT_HOLD", "LOITER")) -> FlightMode:
     """The mode channel (-1..1): low, middle or high, and the mode set for it."""
     pos = 0 if value < -0.33 else (1 if value < 0.33 else 2)
     return FlightMode(modes[pos])

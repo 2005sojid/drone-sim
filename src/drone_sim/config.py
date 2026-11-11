@@ -360,6 +360,11 @@ class FlightControllerConfig:
     max_descent_mps: float = 2.0
     takeoff_altitude_m: float = 1.5
     land_speed_mps: float = 0.6
+    # LOITER: the speed at full stick, and how fast the speed follows the stick (braking
+    # too). ArduPilot's defaults are 12.5 m/s (LOIT_SPEED) and 2.5 m/s^2 (LOIT_BRK_ACCEL),
+    # PX4's 10 m/s (MPC_VEL_MANUAL); 5 m/s suits a camera drone being learned on.
+    loiter_speed_mps: float = 5.0
+    loiter_accel_mps2: float = 2.5
     idle_throttle: float = 0.05
     # Battery voltage (under load) below which the flight controller's supply drops out
     # and it resets (brownout): after a reset it boots disarmed, so the drone falls.
@@ -375,6 +380,10 @@ class FlightControllerConfig:
     # roll, pitch, yaw. Betaflight's defaults (4.3 and later): 70, 670, 0 on every axis. In a
     # profile: one [centre, max, expo] for all axes, or {roll: [...], yaw: [...]}.
     acro_rates: tuple = (BF_RATES, BF_RATES, BF_RATES)
+
+    def __post_init__(self) -> None:
+        if self.loiter_speed_mps <= 0 or self.loiter_accel_mps2 <= 0:
+            raise ConfigError("fc: loiter_speed_mps and loiter_accel_mps2 must be above 0")
 
 
 @dataclass(frozen=True)

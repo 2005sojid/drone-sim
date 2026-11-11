@@ -7,7 +7,7 @@ pitch: 1      # CH2 elevator
 throttle: 2   # CH3
 yaw: 3        # CH4 rudder
 arm: 4        # CH5: a two-position switch (high = armed)
-mode: 5       # CH6: low = ANGLE, mid/high = ALT_HOLD; set to null if unused
+mode: 5       # CH6: low = ANGLE, mid = ALT_HOLD, high = LOITER; set to null if unused
 # modes: [ANGLE, ALT_HOLD, ACRO]   # ACRO on the high end of a 3-position switch
 invert: []    # e.g. [pitch] if forward stick flies backwards
 deadzone: 0.02

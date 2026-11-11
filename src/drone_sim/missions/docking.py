@@ -89,10 +89,28 @@ def target_for(dock: Dock, x: float, y: float, yaw_deg: float) -> Target:
     )
 
 
+def ceiling_clearance(cfg: DroneConfig) -> float:
+    """How far below the ceiling a drone searches indoors: 0.8 m for the micro (flown), more
+    for a bigger one, whose props reach higher and which stops its climb later [E]."""
+    size = Airframe.from_config(cfg).arm_length + cfg.propeller.diameter / 2
+    return 0.8 + 2.0 * max(0.0, size - 0.1)
+
+
+def _inside(v: float, lo: float, hi: float, margin: float) -> float:
+    """``v`` moved at least ``margin`` inside [lo, hi] (the middle if it is too narrow)."""
+    if not margin:
+        return v
+    if hi - lo <= 2 * margin:
+        return (lo + hi) / 2
+    return min(max(v, lo + margin), hi - margin)
+
+
 def layout(
-    room: Room, dock: Dock, seed: int
+    room: Room, dock: Dock, seed: int, start_margin_m: float = 0.0
 ) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
-    """Where the dock (x, y, yaw deg) and the drone's start (x, y, yaw deg) are."""
+    """Where the dock (x, y, yaw deg) and the drone's start (x, y, yaw deg) are. The start
+    keeps ``start_margin_m`` from the edges of the open floor (the sweeps, flown with the
+    micro, use 0: their results stay as published)."""
     rng = random.Random(seed * 7919 + 17)
     x0, x1, y0, y1 = room.bounds
     r = 0.5 * math.hypot(*dock.size_m) + abs(dock.board_offset_y)  # keep the board inside
@@ -101,7 +119,10 @@ def layout(
     dock_pose = (dx, dy, rng.uniform(-180.0, 180.0))
     best, best_d = None, -1.0
     for _ in range(200):
-        sx, sy = rng.uniform(x0, x1), rng.uniform(y0, y1)
+        sx, sy = (
+            _inside(rng.uniform(x0, x1), x0, x1, start_margin_m),
+            _inside(rng.uniform(y0, y1), y0, y1, start_margin_m),
+        )
         d = math.hypot(sx - dx, sy - dy)
         if d >= MIN_START_M:
             best = (sx, sy)
@@ -111,34 +132,40 @@ def layout(
     return dock_pose, (best[0], best[1], rng.uniform(-180.0, 180.0))
 
 
-def fly_docking(
-    profile: DroneConfig | str,
+@dataclass
+class DockSetup:
+    """A dock placed in a room or a world, and what flying to it needs."""
+
+    scene: object  # physics.room.SceneParts: the room with the dock in it, the drone's start
+    cfg: DroneConfig  # the profile with the room's sensors (floor, sun) and auto exposure
+    dock: Dock
+    pose: tuple[float, float, float]  # the dock's x, y, yaw deg
+    start: tuple[float, float, float]  # the drone's
+    target: Target  # what the CV looks for
+    params: LandingParams  # how the landing flies here
+
+
+def dock_setup(
+    cfg: DroneConfig,
     dock: str | Dock = "strips_aligned",
     room: Room | None = None,
     seed: int = 0,
-    detector: str = "aruco",
-    draft_mps: float = 0.0,
     sun: str = "none",
     friction: float | None = None,
     hint_error_m: float | None = None,
-    sensors: str = "realistic",
-    max_time: float = 120.0,
-    foot_travel_m: float = FOOT_TRAVEL_M,
     commit_radius_m: float = 0.03,
     commit_drift_mps: float = 0.1,
-) -> DockingReport:
-    """One docking flight. ``draft_mps``: indoors a fan or an open window (no height
-    profile), outdoors the wind at 10 m. ``hint_error_m``: how far the drone's memory of
-    the dock is off (None: 0.3 m indoors, odometry over a few metres; 1.0 m in a yard) [E].
-    ``foot_travel_m``: the feet's spring travel (0: rigid feet)."""
-    from drone_sim.vehicle import Vehicle
-
-    cfg = profile if isinstance(profile, DroneConfig) else load_profile(profile)
+    start_margin_m: float = 0.0,
+) -> DockSetup:
+    """The dock somewhere on the room's open floor and the drone >= 1.5 m away (both from
+    the seed), the scene with it, and the landing's settings for this room. Shared by the
+    docking flights and the flight window (``fly --world``), so G there flies the same
+    landing as ``drone-sim dock``."""
     room = room or Room(seed=seed)
     d = dock_for(cfg, dock) if isinstance(dock, str) else dock
     if friction is not None:
         d = dataclasses.replace(d, friction=friction)
-    (dx, dy, dyaw), (sx, sy, syaw) = layout(room, d, seed)
+    (dx, dy, dyaw), (sx, sy, syaw) = layout(room, d, seed, start_margin_m)
 
     files, axml = dock_assets(d)
     # A world (worlds/catalog.Place) builds its own scene, in its own light, and the
@@ -153,13 +180,6 @@ def fly_docking(
         cfg = room.with_camera(cfg)
         sun = room.rangefinder_sun if sun == "none" else sun
     cfg = with_surface_sensors(cfg, room, sun)
-    wind = WindConfig(
-        speed_mps=draft_mps,
-        direction_deg=random.Random(seed).uniform(0, 360),
-        gust_mps=0.25 * draft_mps,
-        shear=room.outdoor,
-    )
-    vehicle = Vehicle(cfg, wind=wind, sensors=sensors, seed=seed, scene=scene)
     if hint_error_m is None:
         hint_error_m = 1.0 if room.outdoor else 0.3
     # The contacts reach ~10 cm past the feet: commit to the blind touchdown within 3 cm and
@@ -187,13 +207,51 @@ def fly_docking(
             bounds=bounds,
             **precise,
             min_search_alt=0.5,
-            max_search_alt=room.height_m - 0.8,
+            max_search_alt=room.height_m - ceiling_clearance(cfg),
             cruise_speed=1.0,
             search_speed=0.5,
             descent_fast=0.4,
             slow_below=1.0,
         )
     target = target_for(d, dx, dy, dyaw)
+    return DockSetup(scene, cfg, d, (dx, dy, dyaw), (sx, sy, syaw), target, params)
+
+
+def fly_docking(
+    profile: DroneConfig | str,
+    dock: str | Dock = "strips_aligned",
+    room: Room | None = None,
+    seed: int = 0,
+    detector: str = "aruco",
+    draft_mps: float = 0.0,
+    sun: str = "none",
+    friction: float | None = None,
+    hint_error_m: float | None = None,
+    sensors: str = "realistic",
+    max_time: float = 120.0,
+    foot_travel_m: float = FOOT_TRAVEL_M,
+    commit_radius_m: float = 0.03,
+    commit_drift_mps: float = 0.1,
+) -> DockingReport:
+    """One docking flight. ``draft_mps``: indoors a fan or an open window (no height
+    profile), outdoors the wind at 10 m. ``hint_error_m``: how far the drone's memory of
+    the dock is off (None: 0.3 m indoors, odometry over a few metres; 1.0 m in a yard) [E].
+    ``foot_travel_m``: the feet's spring travel (0: rigid feet)."""
+    from drone_sim.vehicle import Vehicle
+
+    cfg = profile if isinstance(profile, DroneConfig) else load_profile(profile)
+    room = room or Room(seed=seed)
+    setup = dock_setup(cfg, dock, room, seed, sun, friction, hint_error_m,
+                       commit_radius_m, commit_drift_mps)  # fmt: skip
+    d, (dx, dy, _), (sx, sy, _) = setup.dock, setup.pose, setup.start
+    wind = WindConfig(
+        speed_mps=draft_mps,
+        direction_deg=random.Random(seed).uniform(0, 360),
+        gust_mps=0.25 * draft_mps,
+        shear=room.outdoor,
+    )
+    vehicle = Vehicle(setup.cfg, wind=wind, sensors=sensors, seed=seed, scene=setup.scene)
+    params, target = setup.params, setup.target
     sim = vehicle.sim
     monitor = DockMonitor(sim.model, sim.data, d, foot_travel_m)
     landing = run_landing(

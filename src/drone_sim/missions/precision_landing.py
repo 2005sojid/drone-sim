@@ -181,6 +181,8 @@ class PrecisionLanding:
 
         self.phase = Phase.TAKEOFF
         self.phase_t = 0.0
+        self._final: LandingReport | None = None  # the report taken when the mission ended
+        self._wait_from: float | None = None  # when it began waiting for the radio's sticks
         self.log: list[tuple[float, str]] = []
         self.target: np.ndarray | None = None  # target xy in the odometry frame
         self.odom = np.zeros(3)  # integral of the estimated velocity
@@ -344,10 +346,23 @@ class PrecisionLanding:
                 self._set(Phase.GOTO, "flying to the pad's GPS coordinate")
                 return
             if not self._started:
+                v.set_sticks(Sticks(throttle=0.5))  # hands off: sticks centred
+                if self._wait_from is None:
+                    self._wait_from = self.now
+                waited = self.now - self._wait_from
+                if v.rc is not None and abs(v.fc_sticks.throttle - 0.5) > 0.05 and waited < 1.0:
+                    # The radio has not carried the centred sticks to the FC yet (no
+                    # packet since a reset reads as throttle down): a takeoff now would
+                    # be cancelled at once, as by a pilot pulling the throttle. No radio
+                    # for a second: try anyway, and the arming check says why not.
+                    return
                 self._started = True
                 self.log.append((self.now, f"search altitude {self.search_alt:.1f} m"))
-                v.set_sticks(Sticks(throttle=0.5))  # hands off: sticks centred
                 v.takeoff(self.search_alt)
+                if not v.armed:  # not level, crashed, no radio: it never left the ground
+                    why = next((t for t in reversed(v.messages()) if t.startswith("cannot")),
+                               "could not arm")  # fmt: skip
+                    self._set(Phase.CANCELLED, why)
             elif v.fc.auto != "takeoff":  # the FC reports its takeoff complete
                 v.set_mode(FlightMode.GUIDED)
                 self._set(Phase.GOTO, "flying to the pad's GPS coordinate")
@@ -479,13 +494,17 @@ class PrecisionLanding:
 
     # ---- results -------------------------------------------------------------------------
     def report(self) -> LandingReport:
+        """The result so far; once the mission is over, the one taken when it ended (a
+        window keeps the simulation running after it, and the clock must not)."""
+        if self._final is not None:
+            return self._final
         s, st = self.v.state, self.vision.stats
         landed = self.phase is Phase.LANDED
         on_ground = self.phase in (Phase.LANDED, Phase.OFF_PAD)
         # Error from where the target really is (the hint is only the GPS guess of it).
         miss = s.position[:2] - np.array(self.target_cfg.xy)
         err = float(np.hypot(*miss)) if on_ground else None
-        return LandingReport(
+        report = LandingReport(
             profile=self.v.cfg.name,
             phase=self.phase,
             landed=landed,
@@ -502,6 +521,9 @@ class PrecisionLanding:
             energy_mah=s.battery_used_mah,
             log=list(self.log),
         )
+        if self.done:
+            self._final = report
+        return report
 
 
 def run_landing(

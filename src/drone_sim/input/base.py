@@ -18,9 +18,11 @@ class Command(Enum):
     MODE_ANGLE = auto()
     MODE_ALT_HOLD = auto()
     MODE_ACRO = auto()
+    MODE_LOITER = auto()
     RC_OUTAGE = auto()  # the radio goes quiet for a moment: see what the failsafe does
     RESET = auto()
     CAMERA = auto()
+    INSET = auto()  # what the small picture shows
     PAUSE = auto()
     HELP = auto()
     MISSION = auto()  # start / stop the autonomous mission (precision landing)
