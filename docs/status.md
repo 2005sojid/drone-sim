@@ -27,7 +27,7 @@ datasheets, **[E]** an engineering estimate, **untested** not run on anything re
 | Motors, props, ESC losses, battery sag and heat | works; the shipped profiles are calibrated on thrust-stand data | [M] for the shipped motors and props (hover power within ~5 %); ±10–25 % for parts nobody measured | [propulsion-validation.md](propulsion-validation.md) |
 | Flight controller (modes, failsafes, landing detector) | works; modelled on ArduPilot, Betaflight and PX4, **not their code** | the rules are from their documentation; the gains are derived, not tuned on a real drone | [how-it-works.md](how-it-works.md), section 6 |
 | Sensors (flow, ToF, baro, GPS, IMU) | the errors of the fused estimate, not raw sensors through an EKF | [DS] / [E] | [how-it-works.md](how-it-works.md), section 7 |
-| Precision landing on an ArUco marker | works | median 5–8 cm calm, 12–16 cm in 5 m/s (10 landings each) | [precision-landing.md](precision-landing.md) |
+| Precision landing on an ArUco marker | works | median 5–8 cm calm, 12–16 cm in 5 m/s (10 landings each); the micro over 50: 7 cm, 90 % within 13 cm | [precision-landing.md](precision-landing.md) |
 | **Charging dock** (the goal) | works; recommended design: copper strips, drone turned 30° | charges in 49/50 flights in simulated rooms (the one crash: below); untested in reality | [dock.md](dock.md) |
 | Vision: classical CV vs YOLO | works; YOLO trained on simulator frames only; YOLO is too slow on a classic ESP32 (S3 and up work) | untested on real camera images | [vision.md](vision.md) |
 | Compute timing (ESP32, S3, P4, Pi, Hailo, Jetson) | from published benchmarks | [DS] / [E]; int8 accuracy, thermal throttling not modelled | [validation.md](validation.md) |
@@ -62,7 +62,11 @@ finding was reproduced, fixed, given a test, and the test checked to fail on the
 
 Result tables were re-measured after these changes. The micro's calm landing median is
 now 8 cm (it was 4). No single change explains that, and 10 landings are noise. The 450
-in wind went from 4/10 to 9/10.
+in wind went from 4/10 to 9/10. The hardware matrix (13 500 landings, 50 per combination,
+[hardware-matrix.md](hardware-matrix.md)) gives the micro a median of 7 cm and 90 % within
+13 cm. Against the run before the audit, YOLO on a classic ESP32 went from 886 landings of
+900 to 0; the rest moved at most 10 points on average, mostly up in wind, and the
+recommendations stand (wide lens, ArUco, flow on the 3S build).
 
 ## Known gaps, most important first
 
@@ -86,7 +90,7 @@ in wind went from 4/10 to 9/10.
    slow-down fixed that room, broke another and changed nothing over 200 fresh flights,
    so it was left out ([dock.md](dock.md)).
 10. **The missions do not see obstacles.** A long search at 8 m in the field can end in a
-   tree (seen with YOLO on a classic ESP32, which takes seconds per frame).
+   tree: 80 of the 900 matrix flights with YOLO on a classic ESP32 (7 s a frame) did.
 
 ## What to do next (suggested order)
 

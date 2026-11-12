@@ -132,9 +132,9 @@ real drones:
 <sub>Measured 2026-11-12 after the audit (FC failsafes, wind integrator, rate D term, the
 micro's 72 ms motors, rangefinder ray, no compass on the micro).</sub>
 
-Ten landings per row are few: the same `esp32_mini` with video to the PC, flown 50 times in
-[hardware-matrix.md](hardware-matrix.md), gives a median of 7 cm and 90 % within 11 cm in
-calm air, and 35 of 50 within 25 cm, a median of 17 cm and 90 % within 37 cm at 5 m/s.
+Ten landings per row are few: the same `esp32_mini` with video to the PC (ArUco, stock 66° lens), flown 50 times in
+[hardware-matrix.md](hardware-matrix.md), gives a median of 7 cm and 90 % within 13 cm in
+calm air, and 40 of 50 within 25 cm, a median of 16 cm and 90 % within 29 cm at 5 m/s.
 
 No crashes in 60 runs, and none gave up (could not settle over the marker within 60 s
 and landed in place). The error statistics are for the landings on the pad. What stands

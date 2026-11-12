@@ -145,29 +145,33 @@ Micro drone, standard camera; each cell: within 15 / within 25 cm (share of 50 l
 
 | Sensors | Wind, m/s | ArUco, PC | ArUco, S3 | YOLO-pico, PC | YOLO-pico, S3 |
 |---|---|---|---|---|---|
-| profile (flow 0.02 + 0.04 m/s per m, ToF 4 m) | 0 | 98 / 100 % · 7 | 98 / 100 % · 8 | 88 / 100 % · 8 | 60 / 96 % · 12 |
-| profile (flow 0.02 + 0.04 m/s per m, ToF 4 m) | 3 | 58 / 92 % · 13 | 58 / 92 % · 13 | 40 / 82 % · 19 | 28 / 70 % · 20 |
-| flow as measured over carpet (0.02 + 0.022) | 0 | 100 / 100 % · 5 | 100 / 100 % · 5 | 92 / 100 % · 7 | 90 / 100 % · 9 |
-| flow as measured over carpet (0.02 + 0.022) | 3 | 62 / 88 % · 13 | 60 / 90 % · 12 | 36 / 68 % · 18 | 26 / 70 % · 19 |
+| profile (flow 0.02 + 0.04 m/s per m, ToF 4 m) | 0 | 92 / 100 % · 7 | 96 / 100 % · 6 | 80 / 100 % · 10 | 72 / 100 % · 9 |
+| profile (flow 0.02 + 0.04 m/s per m, ToF 4 m) | 3 | 40 / 80 % · 16 | 62 / 94 % · 12 | 32 / 66 % · 18 | 32 / 86 % · 17 |
+| flow as measured over carpet (0.02 + 0.022) | 0 | 96 / 100 % · 6 | 100 / 100 % · 5 | 92 / 100 % · 8 | 96 / 100 % · 9 |
+| flow as measured over carpet (0.02 + 0.022) | 3 | 44 / 88 % · 16 | 64 / 96 % · 12 | 32 / 70 % · 19 | 42 / 70 % · 17 |
 | flow over a plain floor (0.02 + 0.5) | 0 | 0 / 0 % · — | 0 / 0 % · — | 0 / 0 % · — | 0 / 0 % · — |
-| flow over a plain floor (0.02 + 0.5) | 3 | 0 / 0 % · — | 0 / 0 % · — | 0 / 0 % · — | 0 / 0 % · — |
-| ToF in daylight (1.6 m) | 0 | 96 / 96 % · 7 | 96 / 98 % · 7 | 72 / 94 % · 9 | 78 / 96 % · 11 |
-| ToF in daylight (1.6 m) | 3 | 58 / 92 % · 14 | 48 / 90 % · 15 | 34 / 80 % · 18 | 30 / 72 % · 18 |
-| ToF in strong light (0.7 m) | 0 | 0 / 8 % · — | 2 / 4 % · — | 2 / 4 % · 65 | 6 / 12 % · 63 |
-| ToF in strong light (0.7 m) | 3 | 2 / 2 % · — | 2 / 4 % · — | 2 / 10 % · 64 | 2 / 6 % · 116 |
+| flow over a plain floor (0.02 + 0.5) | 3 | 0 / 0 % · — | 0 / 0 % · — | 0 / 2 % · — | 0 / 0 % · — |
+| ToF in daylight (1.6 m) | 0 | 94 / 100 % · 8 | 94 / 96 % · 6 | 82 / 98 % · 11 | 82 / 98 % · 10 |
+| ToF in daylight (1.6 m) | 3 | 50 / 88 % · 15 | 50 / 90 % · 15 | 42 / 88 % · 16 | 44 / 80 % · 15 |
+| ToF in strong light (0.7 m) | 0 | 6 / 8 % · — | 4 / 4 % · — | 6 / 8 % · 74 | 4 / 6 % · 90 |
+| ToF in strong light (0.7 m) | 3 | 0 / 2 % · — | 2 / 4 % · — | 4 / 10 % · 79 | 0 / 4 % · 106 |
 
-* **The flow's measured noise** (carpet) lands closer than the profile in calm air (medians
-  5–9 instead of 7–12 cm) and the same in wind: the profile is the conservative one.
+<sub>Measured 2026-11-13, after the 2026-11-12 audit ([status.md](status.md)).</sub>
+
+* **The flow's measured noise** (carpet) lands a little closer than the profile in calm air
+  (medians 5–9 instead of 6–10 cm) and the same in wind: the profile is the conservative one.
 * **A plain floor** (no texture for the flow sensor) and **strong light** (the ToF gives out
   at 0.7 m, below the 2 m search height) end almost every landing: the drone drifts off, loses
-  the pad, touches down far from it or crashes (83 of the 400 plain-floor runs). Above the rangefinder's range the simulator treats
+  the pad, touches down far from it or crashes (145 of the 400 plain-floor runs). Above the rangefinder's range the simulator treats
   the flow as nearly unusable (0.5 m/s); a firmware that scales it with the barometer would
   do better, so the strong-light row is the pessimistic end. The conclusion stands either
   way: **a flow-only drone needs texture under it and shade (or indoors)**. A patterned mat
   around the dock gives the first.
-* **ToF in daylight** (1.6 m) changes little: within 25 cm by at most 6 points; within
-  15 cm the shares move up to 16 points either way, about the scatter of 50 runs. The
-  vision steers the approach, and the rangefinder matters mostly for the last metre.
+* **ToF in daylight** (1.6 m) changes nothing the scatter can show: within 15 cm the
+  shares move up to 12 points either way, within 25 cm up to 22 (YOLO on the PC at 3 m/s,
+  and upward, which a shorter rangefinder cannot cause). Even the profile's own ArUco on the
+  PC and on the S3 differ by 22 points at 3 m/s: that is how far 50 chaotic flights scatter.
+  The vision steers the approach, and the rangefinder matters mostly for the last metre.
 
 ## 6. Wind
 
@@ -185,7 +189,7 @@ Brommer et al. ([arXiv 1908.06381](https://ar5iv.labs.arxiv.org/html/1908.06381)
 quad on a 90x90 cm charging pad with AprilTags (one 48 cm and three 15 cm), approaching from
 4 m. Touchdown error, 2σ: 0.11 / 0.08 m indoors (27 landings, Vicon), 0.37 / 0.28 m outdoors
 (21 landings, RTK), 0.09 / 0.08 m in their own simulator with 30 km/h wind. Our micro with a
-50 cm ArUco marker in calm air: 90 % within 12 cm (50 landings), the same range as their
+50 cm ArUco marker in calm air: 90 % within 13 cm (50 landings), the same range as their
 indoor result. Their outdoor result is 3x worse than their simulator; expect a real outdoor
 landing to be worse than any simulator says, ours included.
 
