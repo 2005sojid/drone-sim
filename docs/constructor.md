@@ -157,10 +157,12 @@ with a fix, in English or Russian.
 | Layout | allocation rank 4 and every motor helps lift (else uncontrollable), prop tips overlapping, props over the body, uneven load when the centre of mass is off the middle |
 | Driver | type matches the motor (ESC for brushless, MOSFET / bridge for brushed), MOSFET opens from 3.3 V, current vs rating, bridge minimum supply, battery cells vs ESC range, flyback diodes |
 | Power | regulator input voltage (a 6 V LDO on 3S burns) and the heat of a linear one, 3.3 V rail current, ESP32 brownout mid-flight and on a full-throttle punch (with the battery at the `--temp` you give), bulk capacitor |
-| Battery | current vs C rating or cell rating, fake Li-ion labels, gadget LiPos |
+| Battery | hover and full-throttle current vs what the pack can give (a LiPo label above 30C is counted as 30C: real packs measure 15–30C), fake Li-ion labels, gadget LiPos, per-cell sag at full throttle (warned below 3.0 V, and below the empty level) |
+| Motors | full-throttle current vs the motor's rated current (fails above 1.25×), how long it lasts at full throttle before the motor or driver overheats (fails under 30 s) |
+| Wiring | an ESP32 pin map that keeps motors and I2C off the boot, flash, PSRAM, USB and UART0 pins and the battery voltage on ADC1 (ADC2 is dead with Wi-Fi on), the divider for it, connectors and wire gauge for the current, TP4056 R_PROG for the pack, MOSFET gate resistors and PWM frequency |
 | Flight | thrust-to-weight: nominal < 1.0 will not lift off; nominal < 1.4 or 10th percentile < 1.2 has no margin (X); nominal < 2.0 or 10th percentile < 1.6 is sluggish (!). Motor temperature, coreless motors over their rated voltage |
 | Sensors | an IMU at all, hard-mounted IMU, which modes the sensors allow (ANGLE always, ALT_HOLD with a barometer or rangefinder, GUIDED also needs GPS or optical flow); a rangefinder without a barometer holds height only within its range |
-| Test flight | reaches 1 m, no crash, no brownout reset (also on a half-drained pack), hover wobble < 3°, mixer headroom |
+| Test flight | with the FC's model of the drone off by up to 15 % and a 2 m/s wind (a perfect model in still air passed builds that real ones would not): reaches 1 m, no crash, no brownout reset (also on a half-drained pack), hover wobble < 3°, mixer headroom |
 
 The test flight is the simulator, not a lint: a brownout really resets the simulated flight
 controller, which stays down while the supply is low and then needs 0.6 s to boot, and
@@ -216,13 +218,13 @@ The micro build `builds/micro_coreless_1s.yaml` needs an online order or a visit
 roboshop.uz, which could not be checked online. The third example,
 `builds/first_try_mistakes.yaml`, is what a first try with Arduino-shop parts often looks
 like: IRF520 modules, a DevKit with an AMS1117 on 1S, and a gadget LiPo. The constructor
-rejects it and lists four fixes.
+rejects it with four X items (MOSFET not logic-level, a brownout in hover, a pack that cannot give the current, thrust-to-weight 0.15).
 
 Results of the three examples (40 draws, 25 °C):
 
 | Build | Verdict | Mass | Thrust/weight | Hover time | Test flight |
 |---|---|---:|---:|---:|---|
-| `micro_coreless_1s` | will fly | 59 g (55–65) | 2.76 (1.97–4.00) | 9.4 min (6.2–13.8) | passed |
+| `micro_coreless_1s` | will fly, with a caveat (heavy sag at full throttle, 3.37 V a cell on a full pack) | 59 g (55–65) | 2.76 (1.97–4.00) | 9.4 min (6.2–13.8) | passed |
 | `local_a2212_3s` | will fly | 764 g (671–1018) | 3.01 (1.90–3.48) | 7.7 min (4.6–8.6) | passed |
 | `first_try_mistakes` | will not work | 113 g | 0.15 | — | — |
 

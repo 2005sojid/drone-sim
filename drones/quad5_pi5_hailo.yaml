@@ -82,6 +82,8 @@ compute:
   benchmarks:                  # ms per 640x480 frame; replace with your own measurements
     aruco_vga_ms: 8.0          # OpenCV ArUco on one Cortex-A76 core
     yolo11n_640_ms: 30.0       # Hailo-8L, incl. pre/post-processing on the Pi
+    dl_fixed_ms: 11.0          # per frame whatever the network: yolov8n measured 16 ms on a
+                               # Pi 5 against the zoo's 5 ms for the chip (Hailo forum)
 
 components:
   - { name: FC + 4-in-1 ESC stack (F405), mass_g: 25, power_w: 1.0 }

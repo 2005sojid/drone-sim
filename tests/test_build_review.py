@@ -299,7 +299,9 @@ def test_no_barometer_means_height_drifts_above_the_rangefinder():
         for seed in range(6):
             est = StateEstimator(cfg, seed=seed)
             v = Vehicle(load_profile("esp32_mini"), sensors="ideal")
-            truth = dataclasses.replace(v.state, position=np.array([0.0, 0.0, 5.0]), altitude=5.0)
+            # 5 m up, level: the downward rangefinder's ray is 5 m to the floor too.
+            at5 = {"position": np.array([0.0, 0.0, 5.0]), "altitude": 5.0, "range_down": 5.0}
+            truth = dataclasses.replace(v.state, **at5)
             e = 0.0
             for k in range(1, 1001):  # 10 s at 5 m
                 e = est.estimate(dataclasses.replace(truth, time=k * 0.01)).altitude - 5.0

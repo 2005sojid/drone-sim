@@ -25,7 +25,8 @@ motor:
   kv: 14000
   resistance_mohm: 1240       # winding + brushes + MOSFET + leads, from the bench data
   no_load_current_a: 0.08
-  time_constant_ms: 25
+  time_constant_ms: 72         # Crazyflie 2.1 motors: 72 ms from flight data, ~73 ms from
+                               # Bitcraze's step response, 65 ms (Foerster) [M]
   mass_g: 2.7
   diameter_mm: 7
 
@@ -64,13 +65,15 @@ camera:                        # the ESP32-S3 has one camera port: mounted looki
 compute: null                  # no onboard CV, see header
 
 components:
-  - { name: ESP32-S3 board + IMU + MOSFETs, mass_g: 3.5, power_w: 0.6 }
+  - { name: ESP32-S3 board + IMU + baro + MOSFETs, mass_g: 3.5, power_w: 0.6 }  # MPU6050 +
+                               # a BMP280 chip on the board (the Crazyflie has a BMP388)
   - { name: flow deck (PMW3901 + VL53L1X), mass_g: 1.6, power_w: 0.3 }
   - { name: wiring, mass_g: 1 }
 
 sensors:
   velocity_source: flow        # no GPS: optical flow + time-of-flight rangefinder
   rangefinder_max_m: 4
+  magnetometer: false          # MPU6050: no compass, the heading drifts with the gyro
   flow_noise_per_m: 0.04
   baro_noise_m: 0.3
 

@@ -79,6 +79,7 @@ compute:
   benchmarks:
     aruco_vga_ms: 10.0         # OpenCV on one Cortex-A78AE core (1.7 GHz)
     yolo11n_640_ms: 8.0        # TensorRT FP16 on the GPU
+    dl_fixed_ms: 2.0           # [E] copies, letterbox, NMS per frame
 
 components:
   - { name: Pixhawk-class FC, mass_g: 40, power_w: 1.5 }

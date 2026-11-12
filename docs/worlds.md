@@ -67,7 +67,7 @@ as before.
 ## How well the marker is found
 
 `drone-sim world check --frames 150 --patches 3`: 450 frames per world and light, the
-landing camera of `esp32_mini` (OV2640, 640×480) 0.15–1.5 m above the dock
+landing camera of `esp32_mini` (OV2640, 320×240) 0.15–1.5 m above the dock
 (`strips_aligned`) at random spots and headings, tilted a few degrees and moving as a
 hovering drone does, a quarter of the frames beside the dock. The image goes through the
 same degradation as everywhere (exposure, gain noise, lens, motion blur) to the drone's

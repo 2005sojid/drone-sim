@@ -19,10 +19,24 @@ from drone_sim.calc import Performance
 from drone_sim.config import DroneConfig, G
 from drone_sim.fc.mixer import UncontrollableLayoutError, check_allocation
 from drone_sim.physics.airframe import Airframe
-from drone_sim.physics.battery import Battery
+from drone_sim.physics.battery import EMPTY_V, Battery
 from drone_sim.physics.propulsion import RotorModel
 
 LEVELS = ("fail", "warn", "info", "ok")
+
+# Where "short bursts only" becomes "it breaks" [E]: a motor's rating is already a 60 s
+# burst figure (A2212/13T: 13 A for 60 s), so 25 % over it heats ~1.6x faster still; a
+# LiPo at 1.5x what it really gives sags past its limits and puffs.
+MOTOR_OVERLOAD = 1.25
+BATTERY_OVERLOAD = 1.5
+DRIVER_OVERLOAD = 1.25
+DRIVER_MARGIN = 0.85  # full-throttle current above this share of the rating: no margin
+# Full throttle that burns something in under BURN_FAIL_S is a punch-out away from a
+# crash; under BURN_WARN_S it is a long climb away.
+BURN_FAIL_S = 30.0
+BURN_WARN_S = 120.0
+# Per-cell voltage under load below which a cell ages fast if held there.
+SAG_DEEP_V = {"lipo": 3.0, "liion": 2.8}
 
 
 @dataclass(frozen=True)
@@ -252,12 +266,25 @@ def _driver(asm: Assembly, nominal: Performance) -> list[Check]:
         elif i_max > peak:
             out.append(
                 _c(
-                    "warn",
+                    "fail" if i_max > DRIVER_OVERLOAD * peak else "warn",
                     "driver",
                     f"full throttle {i_max:.1f} A per motor > driver {peak:g} A",
                     f"полный газ {i_max:.1f} А на мотор > {peak:g} А драйвера",
                     "limit throttle in the firmware or a stronger driver",
                     "ограничьте газ в прошивке или возьмите драйвер мощнее",
+                )
+            )
+        elif i_max > DRIVER_MARGIN * drv.max_current_a:
+            out.append(
+                _c(
+                    "warn",
+                    "driver",
+                    f"driver current at its limit ({i_max:.1f} A at full throttle, rated "
+                    f"{drv.max_current_a:g} A): cheap drivers are rated optimistically",
+                    f"ток драйвера на пределе ({i_max:.1f} А на полном газе при "
+                    f"{drv.max_current_a:g} А): дешёвые драйверы размечены оптимистично",
+                    f"a driver rated >= {i_max / DRIVER_MARGIN:.0f} A",
+                    f"драйвер на >= {i_max / DRIVER_MARGIN:.0f} А",
                 )
             )
         else:
@@ -322,6 +349,8 @@ def _power(
     asm: Assembly, cfg: DroneConfig, nominal: Performance, ambient_c: float = 25.0
 ) -> list[Check]:
     out, f, c = [], asm.facts, asm.spec.controller
+    if c.powered_from == "bec" and asm.driver.kind == "esc" and not asm.driver.bec_v:
+        return []  # no BEC to power it: _driver fails that, nothing here holds
     reg = asm.regulator
     v_in, heat = f["regulator_in_v"], f["regulator_heat_w"]
     src_en = (
@@ -496,7 +525,22 @@ def _battery(asm: Assembly, nominal: Performance, spreads: Spreads) -> list[Chec
                 "укажите cell_max_current_a из даташита",
             )
         )
-    if nominal.hover_current_a > imax:
+    if nominal.thrust_to_weight < 1.0:
+        # It cannot hover, so there is no hover current: judge the full-throttle attempt.
+        if nominal.max_current_a > imax:
+            out.append(
+                _c(
+                    "fail",
+                    "battery",
+                    f"trying to lift off it draws {nominal.max_current_a:.1f} A, the battery is "
+                    f"good for ~{imax:.1f} A",
+                    f"при попытке взлететь ток {nominal.max_current_a:.1f} А, а батарея "
+                    f"рассчитана на ~{imax:.1f} А",
+                    "a battery with a higher C rating",
+                    "батарея с большим C-рейтингом",
+                )
+            )
+    elif nominal.hover_current_a > imax:
         out.append(
             _c(
                 "fail",
@@ -505,6 +549,19 @@ def _battery(asm: Assembly, nominal: Performance, spreads: Spreads) -> list[Chec
                 f"в висении ток {nominal.hover_current_a:.1f} А, а батарея рассчитана на ~{imax:.1f} А",
                 "a battery with a higher C rating",
                 "батарея с большим C-рейтингом",
+            )
+        )
+    elif nominal.max_current_a > BATTERY_OVERLOAD * imax:
+        out.append(
+            _c(
+                "fail",
+                "battery",
+                f"full throttle draws {nominal.max_current_a:.1f} A, {nominal.max_current_a / imax:.1f}x "
+                f"the ~{imax:.0f} A the pack really gives: it puffs, and a punctured LiPo burns",
+                f"на полном газе ток {nominal.max_current_a:.1f} А — в {nominal.max_current_a / imax:.1f} раза "
+                f"больше ~{imax:.0f} А, которые батарея реально отдаёт: она вздуется, а пробитая LiPo горит",
+                "a bigger pack (more mAh) or a higher real C rating, or smaller props",
+                "батарея ёмче (больше мА·ч) или с большим реальным C, или винты меньше",
             )
         )
     elif nominal.max_current_a > imax:
@@ -527,7 +584,98 @@ def _battery(asm: Assembly, nominal: Performance, spreads: Spreads) -> list[Chec
                 f"ток батареи в норме ({nominal.max_current_a:.1f} А макс. из ~{imax:.0f} А)",
             )
         )
+    if "c_derated" in notes:
+        out.append(
+            _c(
+                "info",
+                "battery",
+                f"{b.c_rating:g}C on the label is a sales figure: counted as "
+                f"{parts.LIPO_REAL_C_MAX:g}C (~{imax:.0f} A), what such packs give on a test",
+                f"{b.c_rating:g}C на этикетке — рекламная цифра: считаю "
+                f"{parts.LIPO_REAL_C_MAX:g}C (~{imax:.0f} А), столько такие батареи дают на тесте",
+                "a pack's real current: its internal resistance on a charger (IR reading)",
+                "реальный ток батареи видно по её сопротивлению на зарядке (IR)",
+            )
+        )
+    floor = SAG_DEEP_V[b.chemistry]
+    if nominal.thrust_to_weight >= 1.0 and nominal.full_cell_v < floor:
+        # A warning, not a fail: a 1S micro punching out in the cold dips this low for a
+        # moment and flies on; held there, the cells age fast. Brownouts are checked apart.
+        out.append(
+            _c(
+                "warn",
+                "battery",
+                f"a full pack sags to {nominal.full_cell_v:.2f} V/cell at full throttle: "
+                f"held below {floor:g} V the cells age fast, and on a half-empty pack it goes lower",
+                f"полная батарея на полном газе проседает до {nominal.full_cell_v:.2f} В на банку: "
+                f"если держать ниже {floor:g} В, банки быстро стареют, а на полупустой будет ещё ниже",
+                "a pack with lower resistance (bigger, higher real C) or smaller props",
+                "батарея с меньшим сопротивлением (ёмче, с большим реальным C) или винты меньше",
+            )
+        )
+    elif nominal.thrust_to_weight >= 1.0 and nominal.full_cell_v < EMPTY_V[b.chemistry]:
+        out.append(
+            _c(
+                "warn",
+                "battery",
+                f"heavy sag at full throttle: {nominal.full_cell_v:.2f} V/cell on a full pack",
+                f"сильная просадка на полном газе: {nominal.full_cell_v:.2f} В на банку у полной батареи",
+                "the pack is near its limit; punch-outs on a half-empty pack go lower",
+                "батарея на пределе; рывки на полупустой просядут ещё ниже",
+            )
+        )
     return out
+
+
+def _motor_current(asm: Assembly, nominal: Performance) -> list[Check]:
+    """Full throttle against the motor's own rating (A2212-class: 12-13 A for 60 s)."""
+    rating = asm.spec.motor.max_current_a
+    i = nominal.max_motor_current_a
+    if nominal.thrust_to_weight < 1.0:
+        return []
+    if rating is None:
+        return [
+            _c(
+                "info",
+                "motor",
+                f"motor current rating not given: full throttle draws {i:.1f} A per motor",
+                f"допустимый ток мотора не указан: на полном газе {i:.1f} А на мотор",
+                "give motor.max_current_a from the listing to check it",
+                "укажите motor.max_current_a из описания, чтобы проверить",
+            )
+        ]
+    if i > MOTOR_OVERLOAD * rating:
+        return [
+            _c(
+                "fail",
+                "motor",
+                f"full throttle draws {i:.1f} A per motor, {i / rating:.1f}x its {rating:g} A "
+                "rating: it burns in the first long climb",
+                f"на полном газе {i:.1f} А на мотор — в {i / rating:.1f} раза больше его "
+                f"{rating:g} А: сгорит при первом долгом подъёме",
+                "smaller or lower-pitch props, fewer cells, or a motor rated for it",
+                "винты меньше или с меньшим шагом, меньше банок, или мотор на такой ток",
+            )
+        ]
+    if i > rating:
+        return [
+            _c(
+                "warn",
+                "motor",
+                f"full throttle draws {i:.1f} A per motor > its {rating:g} A rating",
+                f"на полном газе {i:.1f} А на мотор > его {rating:g} А",
+                "full throttle in short bursts only",
+                "полный газ только короткими рывками",
+            )
+        ]
+    return [
+        _c(
+            "ok",
+            "motor",
+            f"motor current OK ({i:.1f} A at full throttle, rated {rating:g} A)",
+            f"ток мотора в норме ({i:.1f} А на полном газе, допустимо {rating:g} А)",
+        )
+    ]
 
 
 def _flight(asm: Assembly, nominal: Performance, sp: Spreads) -> list[Check]:
@@ -606,13 +754,27 @@ def _flight(asm: Assembly, nominal: Performance, sp: Spreads) -> list[Check]:
                 f"моторы горячие в висении (~{nominal.hover_motor_c:.0f} °C)",
             )
         )
-    if math.isfinite(nominal.full_time_to_fail_s) and nominal.full_time_to_fail_s < 60:
+    t_fail = nominal.full_time_to_fail_s
+    if math.isfinite(t_fail) and t_fail < BURN_FAIL_S:
+        out.append(
+            _c(
+                "fail",
+                "thermal",
+                f"full throttle burns a motor / driver after ~{t_fail:.0f} s (or a driver shuts "
+                "itself down: a motor stops in the air)",
+                f"полный газ сжигает мотор или драйвер за ~{t_fail:.0f} с (или драйвер отключается "
+                "сам: мотор встаёт в воздухе)",
+                "a stronger motor / driver, or smaller props",
+                "мотор или драйвер мощнее, или винты меньше",
+            )
+        )
+    elif math.isfinite(t_fail) and t_fail < BURN_WARN_S:
         out.append(
             _c(
                 "warn",
                 "thermal",
-                f"sustained full throttle burns a motor / driver after ~{nominal.full_time_to_fail_s:.0f} s",
-                f"полный газ дольше ~{nominal.full_time_to_fail_s:.0f} с сжигает мотор или драйвер",
+                f"sustained full throttle burns a motor / driver after ~{t_fail:.0f} s",
+                f"полный газ дольше ~{t_fail:.0f} с сжигает мотор или драйвер",
             )
         )
     rated_v = asm.facts.get("motor_rated_v")
@@ -707,7 +869,13 @@ def _sensors(asm: Assembly) -> list[Check]:
 
 def _firmware(asm: Assembly) -> list[Check]:
     brushed = asm.spec.motor.type == "brushed"
-    fw = "ESP-Drone or esp-fc" if brushed else "esp-fc (PWM / OneShot / DShot ESCs)"
+    # What the board runs (ESP-Drone: brushed quads on ESP32 / S2 / S3 boards; esp-fc: both).
+    drone = "ESP-Drone" in asm.board.firmware
+    esp_fc = next((f.strip() for f in asm.board.firmware.split(",") if "esp-fc" in f), "esp-fc")
+    if brushed:
+        fw = f"ESP-Drone or {esp_fc}" if drone else esp_fc
+    else:
+        fw = f"{esp_fc} (PWM / OneShot / DShot ESCs)"
     out = [_c("info", "firmware", f"firmware: {fw}", f"прошивка: {fw}")]
     if asm.n_motors != 4:
         out.append(
@@ -773,6 +941,7 @@ def run_checks(
         + _power(asm, cfg, nominal, ambient_c)
         + _load(nominal)
         + _battery(asm, nominal, spreads)
+        + _motor_current(asm, nominal)
         + _flight(asm, nominal, spreads)
         + _firmware(asm)
         + _estimates(asm)

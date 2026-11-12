@@ -1,0 +1,110 @@
+# Project status
+
+[Русская версия](status.ru.md)
+
+*Last updated 2026-11-12, after a six-way audit of what already existed.*
+
+## In one paragraph
+
+**The goal:** a drone you build at home from shop parts ($50–200, an ESP32 instead of a
+ready-made flight controller) that flies back to a board on the floor and lands on it so
+that it charges. **Where it is:** everything needed to answer "will my parts fly, how
+well, and will it land on the dock" exists **in the simulator**. That covers the physics
+from the parts list, a flight controller modelled on ArduPilot / Betaflight / PX4, sensor
+errors, the camera and the computer that runs the vision, the dock, and the constructor
+that checks a parts list. **Nothing has flown on real hardware yet.** Every number below
+is a simulator number. Some are anchored to measurements other people published (motor
+and prop thrust stands, chip benchmarks), the rest are estimates. The first real
+measurements are the next step.
+
+## Where each part stands
+
+How sure each part is: **[M]** checked against published measurements, **[DS]** from
+datasheets, **[E]** an engineering estimate, **untested** not run on anything real.
+
+| Part | State | How sure | Where |
+|---|---|---|---|
+| Motors, props, ESC losses, battery sag and heat | works; the shipped profiles are calibrated on thrust-stand data | [M] for the shipped motors and props (hover power within ~5 %); ±10–25 % for parts nobody measured | [propulsion-validation.md](propulsion-validation.md) |
+| Flight controller (modes, failsafes, landing detector) | works; modelled on ArduPilot, Betaflight and PX4, **not their code** | the rules are from their documentation; the gains are derived, not tuned on a real drone | [how-it-works.md](how-it-works.md), section 6 |
+| Sensors (flow, ToF, baro, GPS, IMU) | the errors of the fused estimate, not raw sensors through an EKF | [DS] / [E] | [how-it-works.md](how-it-works.md), section 7 |
+| Precision landing on an ArUco marker | works | median 5–8 cm calm, 12–16 cm in 5 m/s (10 landings each) | [precision-landing.md](precision-landing.md) |
+| **Charging dock** (the goal) | works; recommended design: copper strips, drone turned 30° | charges in 49/50 flights in simulated rooms (the one crash: below); untested in reality | [dock.md](dock.md) |
+| Vision: classical CV vs YOLO | works; YOLO trained on simulator frames only; YOLO is too slow on a classic ESP32 (S3 and up work) | untested on real camera images | [vision.md](vision.md) |
+| Compute timing (ESP32, S3, P4, Pi, Hailo, Jetson) | from published benchmarks | [DS] / [E]; int8 accuracy, thermal throttling not modelled | [validation.md](validation.md) |
+| Constructor (`drone-sim build`) | works: checks, ranges, test flight, profile, pin map, wiring, safety | thrust ±10–25 % for unmeasured parts; one crude independent test (A2212: +24 %) | [constructor.md](constructor.md) |
+| Hardware sourcing (Tashkent shops) | researched 2026-11-05 | prices and stock change | [hardware-sourcing.md](hardware-sourcing.md) |
+| Worlds (house, apartment, rooms, yards) | works | rendering is MuJoCo's: no reflections, no lens glare | [worlds.md](worlds.md) |
+| Your own room from a YAML + a floor photo | works | | [real-world.md](real-world.md) |
+| FS-i6 → USB dongle firmware | written, its decoding tested | **untested on a board** | [firmware/ibus_usb_dongle](../firmware/ibus_usb_dongle/README.md) |
+
+## What the 2026-11-12 audit changed
+
+Six independent reviews looked at what existed: constructor safety, the flight
+controller, sensors and physics, vision and compute, the docs, and code quality. Each
+finding was reproduced, fixed, given a test, and the test checked to fail on the old code
+(mutation testing). The ones that change what you should expect:
+
+| Found | Before | Now |
+|---|---|---|
+| The micro's motor lag | 25 ms (a guess) | 72 ms, the Crazyflie 2.1's from flight data; the rate loop got a D term, as every real FC has, so it still flies the angle gain real autopilots use (6) |
+| RC signal lost, drone with an altitude sensor | Betaflight's DROP: throttle cut, then motors off (the micro fell from 1 m at 6.8 m/s) | lands where it is, as ArduPilot does; DROP only without an altitude sensor |
+| Battery running out | nothing warned; past empty the pack held 2.5 V a cell for ever | ArduPilot's battery failsafe: warning at 3.5 V a cell, landing at 3.3 V; a dead pack collapses |
+| Strong wind | the wind integrator capped at 20° of tilt: 14 m/s blew the 5" away; the landing detector fired at 8–20 m and cut the motors | learns up to the tilt limit; no landing detection while leaning |
+| Landing from a companion computer | descended in `ALT_HOLD`: drifted 34 m in 5 m/s | descends in `LOITER`, holding position |
+| Bad setpoints from the companion | a NaN stayed in the integrator for ever; any speed accepted | refused / clamped, as PX4 does |
+| Rangefinder | saw only the floor | a ray into the scene: tables and the dock count, with ToF offset and noise |
+| Micro on the dock | the flow estimate drifted metres while it sat charging | zero-velocity update on the ground |
+| Micro heading | as if it had a compass | no compass (MPU6050): the heading drifts with the gyro |
+| Compute | Hailo's fixed cost per frame missing; classic ESP32 4.8× too fast | fixed part per frame; the ESP32's measured TFLM rate |
+| Constructor | trusted 100C LiPo labels; no motor-current check; test flight in still air with a perfect model | counts at most 30C; motor current and burn time checked; test flight in 2 m/s wind with the FC's model 15 % off; ESP32 pin map, divider, connectors, wire gauge, TP4056 setting, a safety checklist ([build-safely.md](build-safely.md)) |
+| Precision landing scoring | motors stopping at 7.5 m were scored "landed" | a disarm in the air is a crash |
+| An independent review of these fixes | GUIDED → LOITER flew back to an old altitude (down to the floor after a GUIDED takeoff); a re-arm after an auto-disarm disarmed at once; a stick held a little up cancelled the battery landing (it climbed to 67 m on a dead pack); a drone resting tilted on the ground never counted as landed; a "100C" label still lowered the pack's resistance | each fixed, with a test that fails without the fix |
+
+Result tables were re-measured after these changes. The micro's calm landing median is
+now 8 cm (it was 4). No single change explains that, and 10 landings are noise. The 450
+in wind went from 4/10 to 9/10.
+
+## Known gaps, most important first
+
+1. **No real measurement yet.** The whole chain is unvalidated against a real drone. The
+   cheapest first checks: [validation.md](validation.md#8-what-is-still-unverified-and-the-cheapest-real-test-for-it).
+2. **The flight controller is a model, not the firmware you will flash.** esp-fc or
+   ESP-Drone in the loop, or ArduPilot SITL, is not done.
+3. **The last ~0.7 m of a landing is blind** (the marker no longer fits the frame). The
+   small dock marker helps, but wind still pushes the drone there.
+4. **Raw IMU, vibration and a real EKF** are not simulated (the errors are modelled at
+   the estimator's output).
+5. **Vision models never saw a real image.** Int8 quantisation, rolling shutter and the
+   age of a frame on a busy board are not modelled.
+6. **No retry after a landing that does not charge** (the TP4056 CHRG pin is not read).
+7. **A failed motor** is not handled (on a quad nothing can be: it falls).
+8. **Flying to the marker has no time limit.** The search (90 s) and the settling over
+   the marker (60 s) give up and land in place, but in a headwind stronger than the drone
+   can fly only the battery failsafe ends the flight (as ArduPilot's RTL).
+9. **The micro overshoots the dock's hold height** with its slow (72 ms) motors, into
+   the range where its flow sensor is out of focus: 1 crash in 50 flights (one room). A
+   slow-down fixed that room, broke another and changed nothing over 200 fresh flights,
+   so it was left out ([dock.md](dock.md)).
+10. **The missions do not see obstacles.** A long search at 8 m in the field can end in a
+   tree (seen with YOLO on a classic ESP32, which takes seconds per frame).
+
+## What to do next (suggested order)
+
+1. **Measure** (≈$20–30, no drone needed): one motor + prop on a kitchen scale with a
+   wattmeter, an ESP32-S3 camera board timing the detector, a phone video over a printed
+   marker. Each number replaces an [E] in the simulator.
+2. **Buy the micro's parts** ([hardware-sourcing.md](hardware-sourcing.md)), build it
+   following [build-safely.md](build-safely.md), and log a first tethered hover.
+3. **Firmware in the loop**: run the real ESP32 flight-controller code against the
+   simulator.
+4. Only then new features: tracking, mission logic, MAVLink.
+
+## How to check it yourself
+
+```text
+python scripts/check.py                      # lint, ~670 tests, a smoke landing and build
+drone-sim build micro_coreless_1s            # what the constructor says about a micro
+drone-sim dock --dock strips_aligned --runs 20   # 20 dockings in drawn rooms
+drone-sim land esp32_mini --headless --runs 10   # 10 precision landings
+drone-sim fly --world house                   # fly it yourself (G: land on the dock)
+```

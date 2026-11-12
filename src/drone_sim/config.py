@@ -309,6 +309,9 @@ class SensorsConfig:
     rangefinder_max_m: float = 0.0  # 0 = no rangefinder
     attitude_noise_deg: float = 0.3  # roll / pitch estimate error (1 sigma, slow)
     heading_noise_deg: float = 2.0  # heading error: magnetometer outdoors (1 sigma, slow)
+    # Without a magnetometer nothing corrects the heading: it is the integral of the gyro's
+    # residual bias, and wanders off without bound (a few degrees a minute).
+    magnetometer: bool = True
     flow_min_m: float = 0.08  # optical flow is out of focus closer than this
     gyro_noise_dps: float = 0.15
 
@@ -496,6 +499,12 @@ def _check_compute(c: ComputeConfig, where: str) -> ComputeConfig:
             raise ConfigError(f"{where}: benchmark {key!r} must be a number of ms, got {ms!r}")
         if ms <= 0:
             raise ConfigError(f"{where}: benchmark {key!r} must be > 0 ms, got {ms!r}")
+    fixed, yolo = c.benchmarks.get("dl_fixed_ms"), c.benchmarks.get("yolo11n_640_ms")
+    if fixed is not None and (yolo is None or fixed >= yolo):
+        raise ConfigError(
+            f"{where}: benchmarks.dl_fixed_ms ({fixed:g}) is the part of yolo11n_640_ms that "
+            "does not scale with the network: it needs yolo11n_640_ms, and must be smaller"
+        )
     if c.device is not None:
         check_device(c)
     elif "aruco_vga_ms" not in c.benchmarks:

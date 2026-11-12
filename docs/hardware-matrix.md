@@ -2,6 +2,12 @@
 
 [Русская версия](hardware-matrix.ru.md)
 
+> **Measured before the 2026-11-12 audit, being re-run.** Since then the micro's motors
+> got their measured lag, the FC a D term, the classic ESP32 its measured (4.8x slower)
+> network speed, and a few failsafes changed ([status.md](status.md)). The YOLO rows on
+> the classic ESP32 are certainly too good: it no longer lands with YOLO at all
+> ([vision.md](vision.md)). How far the other rows move is known only after the re-run.
+
 Which vision computer, detector, camera and position sensor does a home-built drone need to
 land on a dock, and in how much wind? `drone-sim matrix` flies every combination 50 times
 and counts the misses against dock tolerances of 3, 5, 10, 15 and 25 cm.

@@ -122,31 +122,37 @@ real drones:
 
 | Profile | CV runs on | Wind | Landed within 25 cm | Median error | 90 % within | Mean time |
 |---|---|---:|---:|---:|---:|---:|
-| `esp32_mini` | PC over Wi-Fi (≈130–230 ms, stalls up to 1–2 s) | calm | 10/10 | 4 cm | 8 cm | 18 s |
-| `esp32_mini` | PC over Wi-Fi | 5 m/s | 7/10 | 17 cm | 29 cm | 32 s |
-| `quad5_pi5_hailo` | onboard Pi 5 (43 ms, 23 % load, +1.3 W) | calm | 10/10 | 10 cm | 13 cm | 22 s |
-| `quad5_pi5_hailo` | onboard | 5 m/s | 6/10 | 22 cm | 31 cm | 28 s |
-| `quad450_jetson` | onboard Jetson (50 ms, 29 % load) | calm | 9/10 | 8 cm | 20 cm | 21 s |
-| `quad450_jetson` | onboard | 5 m/s | 4/10, 4 gave up | 18 cm | 36 cm | 52 s |
+| `esp32_mini` | PC over Wi-Fi (≈130–230 ms, stalls up to 1–2 s) | calm | 10/10 | 8 cm | 15 cm | 18 s |
+| `esp32_mini` | PC over Wi-Fi | 5 m/s | 7/10 | 16 cm | 31 cm | 26 s |
+| `quad5_pi5_hailo` | onboard Pi 5 (43 ms, 23 % load, +1.3 W) | calm | 10/10 | 7 cm | 14 cm | 22 s |
+| `quad5_pi5_hailo` | onboard | 5 m/s | 7/10 | 12 cm | 28 cm | 28 s |
+| `quad450_jetson` | onboard Jetson (50 ms, 29 % load) | calm | 10/10 | 5 cm | 11 cm | 20 s |
+| `quad450_jetson` | onboard | 5 m/s | 9/10 | 14 cm | 25 cm | 29 s |
+
+<sub>Measured 2026-11-12 after the audit (FC failsafes, wind integrator, rate D term, the
+micro's 72 ms motors, rangefinder ray, no compass on the micro).</sub>
 
 Ten landings per row are few: the same `esp32_mini` with video to the PC, flown 50 times in
 [hardware-matrix.md](hardware-matrix.md), gives a median of 7 cm and 90 % within 11 cm in
 calm air, and 35 of 50 within 25 cm, a median of 17 cm and 90 % within 37 cm at 5 m/s.
 
-No crashes in 60 runs. "Gave up" means it could not settle over the marker within 60 s and
-landed in place, without tipping over. The error statistics are for the landings on the
-pad. What stands out:
+No crashes in 60 runs, and none gave up (could not settle over the marker within 60 s
+and landed in place). The error statistics are for the landings on the pad. What stands
+out:
 
-- The tiny ESP32 lands *more* precisely in calm air than the GPS quads. Its velocity comes
-  from optical flow, which gets better close to the ground, while GPS velocity keeps its
-  ~6 cm/s error, and that error adds up in the blind last 0.7 m. This is why real
-  precision-landing kits add a downward flow sensor and a rangefinder. (The flow's error
-  floor of 2 cm/s and the 8 cm minimum range are modelled.)
-- Wind costs every drone 10–13 cm, mostly in the blind last 0.7 m through the wind
-  shear (lesson 8).
-- The heavy 450 with slow 9.5" props is the weakest in wind. Its fixed camera tilts by
-  10–18° to hold position, so the marker keeps sliding out of view around 1 m, and it
-  takes twice as long. This is the case for a gimbal.
+- In calm air the three land within a few cm of each other (median 5–8 cm), which is
+  within the noise of 10 landings. The micro used to land the most precisely (4 cm). No
+  single change of the audit explains the 8 cm: rolled back one at a time (its motors'
+  measured 72 ms lag, the compass it does not have, the rangefinder's offset and noise)
+  the same 10 landings give 5–8 cm, and all three together 5 cm. The 50-landing matrix
+  ([hardware-matrix.md](hardware-matrix.md)) is the number to trust.
+- Wind costs every drone 5–9 cm of median error, mostly in the blind last 0.7 m through
+  the wind shear (lesson 8).
+- The heavy 450 with slow 9.5" props used to be the weakest in wind (4/10, four gave up,
+  52 s). Two FC fixes changed that: the wind integrator was capped at 0.35 g and now goes
+  up to the tilt limit, and its angle loop now reaches the gain real autopilots fly. Its
+  fixed camera still tilts by 10–18° to hold position in wind, which is the case for a
+  gimbal.
 
 Each line is 10 landings with seeds 10–19 (wind, gusts, sensor errors, link
 loss, GPS error of the pad's coordinate). Gusts are 25 % of the mean wind. Error is the

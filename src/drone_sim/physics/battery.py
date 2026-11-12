@@ -48,7 +48,8 @@ EMPTY_V = {"lipo": 3.5, "liion": 3.3}
 CUTOFF_V = {"lipo": 3.3, "liion": 3.0}
 CELL_EMPTY_V = EMPTY_V["lipo"]
 CELL_CUTOFF_V = CUTOFF_V["lipo"]
-CELL_FLOOR_V = 2.5  # the terminal voltage never reads lower (a collapsed pack)
+CELL_FLOOR_V = 2.5  # the terminal voltage never reads lower (a collapsed pack)...
+DEAD_CELL_V = 1.0  # ...until it is run past empty: then it collapses to this
 R1_RATIO = 0.5  # slow (diffusion) resistance relative to R0
 TAU_S = 20.0  # its time constant
 ARRHENIUS_K = 2500.0  # activation energy / R, kelvin: ~2.2x resistance at 0 C vs 25 C
@@ -67,10 +68,12 @@ def capacity_factor(temp_c: float) -> float:
 
 
 def resistance_scale(soc: float, temp_c: float) -> float:
-    """How much higher the resistance is than at 25 C and mid charge."""
+    """How much higher the resistance is than at 25 C and mid charge. Past empty it climbs
+    steeply: an over-discharged cell cannot carry the current (x21 at -5 %)."""
     low = max(0.0, 0.25 - soc) / 0.25
     t = math.exp(ARRHENIUS_K * (1.0 / (temp_c + 273.15) - 1.0 / (REF_C + 273.15)))
-    return (1.0 + low * low) * t
+    dead = 1.0 + 20.0 * max(0.0, -soc) / -SOC_MIN
+    return (1.0 + low * low) * t * dead
 
 
 class Battery:
@@ -104,9 +107,17 @@ class Battery:
         return CUTOFF_V[self.cfg.chemistry]
 
     @property
+    def floor_cell_v(self) -> float:
+        """The lowest the terminal reads: CELL_FLOOR_V down to empty, then falling to
+        DEAD_CELL_V at SOC_MIN (it was 2.5 V for ever: a micro hovered on it for 3000 s)."""
+        if self.soc >= 0.0:
+            return CELL_FLOOR_V
+        return CELL_FLOOR_V + (DEAD_CELL_V - CELL_FLOOR_V) * min(self.soc / SOC_MIN, 1.0)
+
+    @property
     def voltage(self) -> float:
         sag = self.current * self.r0 + self.v_rc
-        return max(self.open_circuit_voltage - sag, self.cfg.cells * CELL_FLOOR_V)
+        return max(self.open_circuit_voltage - sag, self.cfg.cells * self.floor_cell_v)
 
     @property
     def cell_voltage(self) -> float:
@@ -133,7 +144,7 @@ class Battery:
         # Heat: instant I^2 R0 plus what the slow branch dissipates (never more than the
         # voltage actually lost, when the collapse floor is active).
         heat = current * current * r0 + self.v_rc * self.v_rc / max(r1, 1e-9)
-        floor_drop = max(self.open_circuit_voltage - self.cfg.cells * CELL_FLOOR_V, 0.0)
+        floor_drop = max(self.open_circuit_voltage - self.cfg.cells * self.floor_cell_v, 0.0)
         if current * r0 + self.v_rc > floor_drop:
             heat = min(heat, current * floor_drop)
         cooling = self._cooling * (1.0 + 0.15 * airspeed)

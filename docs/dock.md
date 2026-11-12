@@ -40,37 +40,53 @@ the 3S build in a yard (its own dock, built by `design()` for its feet).
 
 | Setup | Charging | 95 % CI | Landing offset p50 / p90 | Why the misses |
 |---|---|---|---|---|
-| **strips_aligned** (recommended) | **50/50** | 93–100 % | 3.2 / 7.4 cm | |
-| strips, any heading | 49/50 | 90–100 % | 3.2 / 7.4 cm | one polarity only ×1 |
-| plates | 28/50 | 42–69 % | 2.9 / 7.1 cm | one polarity only ×22 |
-| funnel | 17/50 | 22–48 % | 3.6 / 10.7 cm | no foot on a contact ×30, tilted ×2 |
-| carpet | 49/50 | 90–100 % | 2.9 / 6.6 cm | one polarity only ×1 |
+| **strips_aligned** (recommended) | **49/50** | 90–100 % | 3.1 / 7.1 cm | crashed ×1 (seed 27, below) |
+| strips, any heading | 47/50 | 84–98 % | 3.3 / 7.3 cm | one polarity only ×2, tilted 11° ×1 |
+| plates | 31/50 | 48–74 % | 3.1 / 7.8 cm | one polarity only ×18, no foot on a contact ×1 |
+| funnel | 18/50 | 24–50 % | 4.0 / 10.3 cm | no foot on a contact ×22, one polarity only ×6, tilted 14° ×1 |
+| carpet | 48/50 | 87–99 % | 2.8 / 7.2 cm | no foot on a contact ×1, one polarity only ×1 |
 | plain floor (smooth tiles) | 0/50 | 0–7 % | — | crashed ×50 (drifted into a wall: prop strike) |
-| fan, 0.5 m/s | 49/50 | 90–100 % | 3.8 / 7.6 cm | one polarity only ×1 |
-| fan, 1 m/s | 48/50 | 87–99 % | 4.3 / 7.3 cm | one polarity only ×1, tilted 11° ×1 |
-| friction 0.3 / 0.5 | 50/50, 50/50 | 93–100 % | 3.3 / 7.4 cm | |
-| rigid feet | 31/50 | 48–74 % | 3.2 / 7.4 cm | one polarity only ×19 |
-| remembered dock position 0.6 m off | 49/50 | 90–100 % | 3.0 / 6.6 cm | no foot on a contact ×1 |
-| VL53L0X (sold locally) instead of VL53L1X | 50/50 | 93–100 % | 3.2 / 7.4 cm | |
-| 3S, grass yard | 49/50 | 90–100 % | 3.2 / 6.2 cm | one polarity only ×1 |
-| 3S, grass yard, strips any heading | 49/50 | 90–100 % | 3.2 / 5.9 cm | one polarity only ×1 |
-| 3S, grass yard, wind 3 m/s | 40/50 | 67–89 % | 5.3 / 17.3 cm | one polarity only ×6, no foot on a contact ×4 |
-| 3S, paving, sun on the rangefinder | 50/50 | 93–100 % | 3.0 / 5.0 cm | |
+| fan, 0.5 m/s | 49/50 | 90–100 % | 3.3 / 6.8 cm | no foot on a contact ×1 |
+| fan, 1 m/s | 50/50 | 93–100 % | 5.0 / 10.1 cm | |
+| friction 0.3 / 0.5 | 49/50, 48/50 | 87–100 % | 3.4 / 7.3, 3.0 / 6.9 cm | crashed ×1 each (seed 27), tilted 11° ×1 |
+| rigid feet | 31/50 | 48–74 % | 3.1 / 7.1 cm | one polarity only ×18, crashed ×1 (seed 27) |
+| remembered dock position 0.6 m off | 48/50 | 87–99 % | 3.2 / 8.8 cm | no foot on a contact ×1, one polarity only ×1 |
+| VL53L0X (sold locally) instead of VL53L1X | 49/50 | 90–100 % | 3.1 / 7.1 cm | crashed ×1 (seed 27) |
+| 3S, grass yard | 49/50 | 90–100 % | 2.7 / 5.0 cm | one polarity only ×1 |
+| 3S, grass yard, strips any heading | 50/50 | 93–100 % | 2.7 / 5.1 cm | |
+| 3S, grass yard, wind 3 m/s | 46/50 | 81–97 % | 5.0 / 9.0 cm | one polarity only ×4 |
+| 3S, paving, sun on the rangefinder | 50/50 | 93–100 % | 2.8 / 5.2 cm | |
+
+<sub>Measured 2026-11-12, after the audit (measured motor lag, the FC's D term, a
+rangefinder that sees the dock, no compass on the micro, zero-velocity updates on the
+ground).</sub>
 
 No landing in these 850 shorted the supply (a foot across a gap).
+
+**The one crash, and how much a difference between runs means.** The five crashes
+outside the plain floor are all seed 27, the same room: with its 72 ms motors the micro
+arrives at the hold height (just above the commit height) at the full 0.35 m/s and
+overshoots it to 6 cm, where the flow sensor is out of focus; the estimate drifts 0.4 m,
+it loses the dock and hits the furniture. Slowing down onto the hold height removed that
+crash, but on 50 fresh seeds (100–149) it gave the same 143 charging of 200 over
+strips_aligned, plates, funnel and fan 0.5 m/s as without it, no crash either way, and it
+broke another room (seed 37 in a draft, which then missed the contacts). Over all 850
+flights, 52 went from charging to not and 41 the other way. So a single room says little,
+and a difference of ±5 on a row is noise. The slow-down was left out; the overshoot is a
+known weakness of the micro's slow motors.
 
 ## Why these choices
 
 **Strips, not two plates.** Two plates either side of a slit need the drone square to the
 slit with its left feet on one plate and its right feet on the other: it forgives only
-±2.1 cm across the slit. Flown: 28 of 50. Strips repeat, so wherever the drone lands, some
+±2.1 cm across the slit. Flown: 31 of 50. Strips repeat, so wherever the drone lands, some
 foot is on each polarity.
 
 **Turned 30°.** Square to the strips, both pairs of feet share one phase: when one foot
 lands in a gap, its partner does too. In flight they ended in two gaps at once 8 % of the
 time (a domed foot slides off a 0.1 mm copper edge into the groove). Turned 30°, each foot
 has its own phase, and a 42 mm pitch puts feet on both polarities wherever it lands.
-Strips with any heading (`strips`, a 44 mm pitch) are almost as good (49 of 50) and need
+Strips with any heading (`strips`, a 44 mm pitch) are almost as good (47 of 50) and need
 no heading control.
 
 **A funnel does not work for the micro.** Sloped walls that slide the feet into a pocket
@@ -78,7 +94,7 @@ are the textbook answer. But the micro's props turn only 23.6 mm above its feet 
 55 mm from its centre; tipping 15° on a wall brings a prop tip 14 mm lower. Walls must stay
 under ~10 mm, and at 30° (steep enough to slide on at a friction of 0.4) they reach only
 14 mm past the pocket: they centre a drone that lands within ~1.6 cm, which it does anyway.
-Flown: 17 of 50, most misses with no foot on a contact.
+Flown: 18 of 50, most misses with no foot on a contact.
 
 **Sprung feet.** A rigid four-legged frame stands on two diagonal feet over a 0.1 mm copper
 step; the other two hang in the air and may be the only ones on a polarity. Flown with

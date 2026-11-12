@@ -1,8 +1,11 @@
 """The pilot's radio: delay, lost packets, and Betaflight's failsafe when it goes quiet."""
 
+import dataclasses
+
 import numpy as np
 import pytest
 
+from drone_sim.config import load_profile
 from drone_sim.fc.controller import FlightMode, Sticks
 from drone_sim.rc_link import HOLD, OK, STAGE1, STAGE2, RcLink, RcLinkConfig
 from drone_sim.vehicle import Vehicle
@@ -44,8 +47,16 @@ def test_losses_are_the_set_fraction_and_come_in_bursts():
     assert sum(runs) / 40000 == pytest.approx(0.1, rel=0.1)
 
 
-def _flying(mode=FlightMode.ANGLE, **rc) -> Vehicle:
-    v = Vehicle("esp32_mini", sensors="ideal", rc_link=RcLinkConfig(**rc))
+def _blind():
+    """The micro with no altitude sensor (no barometer, no rangefinder): no ALT_HOLD, so
+    a lost link is Betaflight's: throttle off, then the motors stop (DROP)."""
+    cfg = load_profile("esp32_mini")
+    s = dataclasses.replace(cfg.sensors, baro=False, rangefinder_max_m=0.0, velocity_source="none")
+    return dataclasses.replace(cfg, sensors=s)
+
+
+def _flying(mode=FlightMode.ANGLE, profile=None, **rc) -> Vehicle:
+    v = Vehicle(profile or _blind(), sensors="ideal", rc_link=RcLinkConfig(**rc))
     v.run(0.2)
     v.set_mode(mode)
     v.set_sticks(Sticks(throttle=0.0))
@@ -74,6 +85,54 @@ def test_betaflights_failsafe_timeline():
     assert not v.armed and "failsafe" in v.fc.disarm_reason
 
 
+@pytest.mark.parametrize("mode", [FlightMode.ANGLE, FlightMode.ALT_HOLD, FlightMode.LOITER])
+def test_with_an_altitude_sensor_a_lost_link_lands(mode):
+    """ArduPilot's FS_THR_ENABLE = Land: at stage 1 it lands where it is (holding the
+    position with flow), sticks centred. Betaflight's throttle cut first dropped the micro
+    from ANGLE at 6.8 m/s, and in ALT_HOLD the throttle-down frame was a full descent."""
+    if mode is FlightMode.ANGLE:
+        v = _flying(mode, profile="esp32_mini")
+    else:
+        v = Vehicle("esp32_mini", sensors="ideal", rc_link=RcLinkConfig())
+        v.set_sticks(Sticks(throttle=0.5))
+        v.run(0.6)  # the first packets
+        v.set_mode(mode)
+        v.takeoff(1.0)
+        v.run(4.0)
+    z0, p0 = v.state.altitude, v.state.position[:2].copy()
+    t0 = v.state.time
+    v.rc.outage(t0, 60.0)
+    v.set_sticks(Sticks(pitch=1.0, throttle=1.0))  # never arrives
+    v.run(0.45)
+    assert v.rc.stage == STAGE1 and v.fc.auto == "land", v.messages()
+    assert v.mode in (FlightMode.LOITER, FlightMode.ALT_HOLD)
+    assert v._fc_sticks == Sticks(throttle=0.5)
+    assert any("no RC signal, landing" in m for m in v.messages(t0))
+    assert not any("DROP" in m for m in v.messages(t0))
+    worst_vz = 0.0
+    while v.armed and v.state.time < t0 + 30.0:
+        v.run(0.05)
+        worst_vz = min(worst_vz, float(v.state.velocity[2]))
+    assert not v.armed and v.fc.disarm_reason == "landed", v.messages()
+    assert not v.sim.crashed and v.state.altitude < 0.05
+    assert worst_vz > -1.2  # its descent speed, not a fall (it fell at 6.8 m/s)
+    assert z0 > 0.3
+    if mode is FlightMode.LOITER:
+        assert np.linalg.norm(v.state.position[:2] - p0) < 0.3
+
+
+def test_with_an_altitude_sensor_on_the_ground_it_still_disarms():
+    v = Vehicle("esp32_mini", sensors="ideal", rc_link=RcLinkConfig())
+    v.set_mode(FlightMode.ALT_HOLD)
+    v.set_sticks(Sticks(throttle=0.5))
+    v.run(0.2)
+    assert v.arm()
+    v.rc.outage(v.state.time, 3.0)
+    v.run(1.6)
+    assert not v.armed and v.fc.disarm_reason.startswith("failsafe")
+    assert not v.sim.crashed
+
+
 def test_sticks_during_the_failsafe():
     v = _flying()
     v.set_sticks(Sticks(pitch=0.3, throttle=0.62))
@@ -87,7 +146,7 @@ def test_sticks_during_the_failsafe():
 
 
 def test_after_a_drop_arming_waits_for_the_signal():
-    v = Vehicle("esp32_mini", sensors="ideal", rc_link=RcLinkConfig())
+    v = Vehicle(_blind(), sensors="ideal", rc_link=RcLinkConfig())
     v.set_mode(FlightMode.ANGLE)
     v.run(0.2)
     assert v.arm()  # armed on the ground (a drop in the air ends in a crash)
@@ -188,3 +247,24 @@ def test_heavy_loss_is_still_the_set_fraction(loss, burst):
     link = RcLink(RcLinkConfig(loss=loss, loss_burst=burst), seed=5)
     lost = sum(link._lose() for _ in range(60000))
     assert lost / 60000 == pytest.approx(loss, abs=0.015)
+
+
+def test_after_the_link_is_back_a_mode_change_takes_over():
+    """As ArduPilot: when the signal returns the failsafe's landing carries on (a stick
+    still held up from before must not climb away with it); a mode change takes over."""
+    v = Vehicle("esp32_mini", sensors="ideal", rc_link=RcLinkConfig())
+    v.set_sticks(Sticks(throttle=0.5))
+    v.run(0.6)
+    v.set_mode(FlightMode.LOITER)
+    v.takeoff(2.0)
+    v.run(5.0)
+    t0 = v.state.time
+    v.rc.outage(t0, 0.8)
+    v.set_sticks(Sticks(throttle=0.8))
+    v.run(2.0)
+    assert v.rc.stage == OK and v.fc.auto == "land", v.messages(t0)
+    assert not any("cancelled by pilot" in m for m in v.messages(t0))
+    v.set_mode(FlightMode.ALT_HOLD)
+    v.run(0.5)
+    assert v.fc.auto is None and any("cancelled by pilot" in m for m in v.messages(t0))
+    assert v.state.velocity[2] > 0.2

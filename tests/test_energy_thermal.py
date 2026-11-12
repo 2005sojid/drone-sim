@@ -12,6 +12,7 @@ from drone_sim.config import G, air_density, load_profile
 from drone_sim.fc.controller import Sticks
 from drone_sim.physics.battery import (
     CELL_FLOOR_V,
+    DEAD_CELL_V,
     Battery,
     capacity_factor,
     resistance_scale,
@@ -77,7 +78,9 @@ def test_empty_pack_collapses_and_never_creates_energy(quad5):
         b.step(30.0, 0.01)
         heat_bound.append((b.temp_c - before, 30.0 * (ocv - b.voltage)))
     assert b.remaining_fraction == 0.0
-    assert b.cell_voltage == pytest.approx(CELL_FLOOR_V)  # collapsed, not still at 3.3 V
+    # Run far past empty it collapses to DEAD_CELL_V (it held 2.5 V a cell for ever: a
+    # micro hovered on that for 3000 s).
+    assert b.cell_voltage == pytest.approx(DEAD_CELL_V)
     assert b.open_circuit_voltage / quad5.battery.cells < 3.0
     # Heat per step never exceeds the power actually lost inside the pack.
     c = b._heat_capacity

@@ -77,6 +77,25 @@ DIRECT_THROTTLE_MODES = (FlightMode.ANGLE, FlightMode.ACRO)
 AIRMODE_START = 0.25  # Betaflight airmode_start_throttle_percent
 RATE_LIMIT_DPS = 1998.0  # Betaflight's cap on a rate setpoint
 GUIDED_TIMEOUT_S = 0.5
+# Rate loop design (see Gains.derive). The angle loop is ANGLE_SEPARATION times slower
+# than the rate loop, and should reach ANGLE_KP_MIN (1/s): ArduPilot's default angle P is
+# 4.5, PX4's 6.5, the Crazyflie's 6. The rate loop's kp * tau is at least RATE_K_MIN (P
+# alone damps it there, zeta 0.85); stiffer where the angle loop needs it, D keeping zeta.
+RATE_K_MIN = 0.35
+RATE_ZETA = 0.5 / math.sqrt(RATE_K_MIN)  # 0.85: kd = 0 at the minimum
+ANGLE_SEPARATION = 2.5 / math.sqrt(RATE_K_MIN)  # omega_n / angle_kp (4.2)
+ANGLE_KP_MIN = 6.0
+D_LPF_HZ = 80.0  # D-term low-pass (Betaflight's dterm_lpf1 is 75 Hz by default)
+GUIDED_MAX_XY_MPS = 12.0  # a companion's speed command is clamped (PX4 MPC_XY_VEL_MAX)
+# Battery failsafe on the voltage under load, per cell (ArduPilot BATT_LOW_VOLT /
+# BATT_CRT_VOLT with BATT_LOW_TIMER 10 s): low warns, critical lands. Below the low level
+# it will not arm (BATT_ARM_VOLT).
+BATT_LOW_V = {"lipo": 3.5, "liion": 3.1}
+BATT_CRIT_V = {"lipo": 3.3, "liion": 2.9}
+BATT_TIMER_S = 10.0
+LAND_DETECT_MAX_TILT_DEG = 20.0  # ArduPilot / PX4 do not call a leaning drone landed
+LAND_DETECT_TILT_FREE_M = 1.0  # below this over home the tilt is not checked (see _vertical)
+DISARM_DELAY_S = 10.0  # ArduPilot DISARM_DELAY: landed in ALT_HOLD / LOITER, then disarm
 TIP_OVER = "tipping over on touchdown"
 # ArduPilot's crash check (ArduCopter/crash_check.cpp): in a self-levelling mode, leaning
 # over 15 deg and over 30 deg away from the commanded attitude for 2 s, while accelerating
@@ -153,6 +172,7 @@ class ModelError:
 class Gains:
     rate_kp: float
     rate_ki: float
+    rate_kd: float  # on the measured angular acceleration (roll / pitch), dimensionless
     yaw_kp: float
     yaw_ki: float
     angle_kp: float
@@ -166,15 +186,23 @@ class Gains:
     @classmethod
     def derive(cls, cfg: DroneConfig) -> Gains:
         tau = cfg.motor.time_constant
-        rate_kp = 0.35 / tau  # damping ratio ~0.85 against the motor lag
+        # The rate loop against the motor lag: tau s^2 + (1 + kd) s + kp = 0. P alone
+        # (kd = 0) only damps it with kp * tau = 0.35 (zeta 0.85): with the Crazyflie's
+        # 72 ms motors that is an angle loop 3x softer than the one its firmware flies
+        # (angle kp 6), and the micro drifted into furniture. A D term, as every FC has,
+        # keeps zeta with a stiffer kp.
+        k = max(RATE_K_MIN, (ANGLE_KP_MIN * ANGLE_SEPARATION * tau) ** 2)
+        rate_kp = k / tau
+        rate_kd = max(2.0 * RATE_ZETA * math.sqrt(k) - 1.0, 0.0)
         omega_n = math.sqrt(rate_kp / tau)
-        angle_kp = rate_kp / 2.5
+        angle_kp = omega_n / ANGLE_SEPARATION
         vel_kp = min(1.8, angle_kp / 3.0)  # velocity loop well below the attitude loop
         gains = cls(
             rate_kp=rate_kp,
             rate_ki=rate_kp * 0.1 * omega_n,
-            yaw_kp=rate_kp * 0.6,
-            yaw_ki=rate_kp * 0.6 * 0.05 * omega_n,
+            rate_kd=rate_kd,
+            yaw_kp=0.35 / tau * 0.6,  # yaw: no D (its torque is the props' drag, slow)
+            yaw_ki=0.35 / tau * 0.6 * 0.05 * math.sqrt(0.35) / tau,
             angle_kp=angle_kp,
             vz_kp=4.0,
             vz_ki=2.0,
@@ -283,7 +311,10 @@ class FlightController:
         self.armed = False
         self.landed = True
         self.auto: str | None = None  # "takeoff" | "land" | None
+        self.land_forced = False  # a failsafe's landing: the throttle stick cannot stop it
         self.rate_i = np.zeros(3)
+        self._omega_prev: np.ndarray | None = None
+        self._d_f = np.zeros(3)  # filtered angular acceleration, for the D term
         self.vz_i = 0.0
         self.z_target = 0.0
         self.home_z = 0.0
@@ -304,6 +335,9 @@ class FlightController:
         self._prev_v: np.ndarray | None = None
         self.disarm_reason = ""
         self._disarm_timer = 0.0
+        self._batt_low_t = 0.0  # how long the voltage under load has been below the level
+        self._batt_crit_t = 0.0
+        self.battery_failsafe = ""  # "", "low" or "critical"
         self._now = 0.0
         self.telemetry: dict = {}
 
@@ -336,6 +370,17 @@ class FlightController:
         if self.mode in DIRECT_THROTTLE_MODES and sticks.throttle > 0.1:
             self.say("cannot arm: throttle not low")
             return False
+        if self.mode in (FlightMode.ALT_HOLD, FlightMode.LOITER) and (
+            sticks.throttle > 0.5 + THROTTLE_DEADBAND / 2
+        ):
+            # ArduPilot: "Throttle too high" - above centre it would climb away at once.
+            self.say("cannot arm: throttle above centre")
+            return False
+        cell_v = state.battery_voltage / self.cfg.battery.cells
+        low_v = BATT_LOW_V[self.cfg.battery.chemistry]
+        if cell_v < low_v:
+            self.say(f"cannot arm: battery low ({cell_v:.2f} V per cell, < {low_v:g} V)")
+            return False
         self.armed = True
         self.airmode = False
         self._quiet_t = 0.0
@@ -348,7 +393,15 @@ class FlightController:
         self.home_z = state.position[2]
         self.z_target = state.position[2]
         self.rate_i[:] = 0.0
+        # The D term's memory and the auto-disarm timer are from the last flight: a re-arm
+        # after "auto (landed)" disarmed again on its first step (the timer stood at 10 s).
+        self._omega_prev = None
+        self._d_f[:] = 0.0
+        self._disarm_timer = 0.0
+        self.land_forced = False
         self.vz_i = 0.0
+        self._batt_low_t = self._batt_crit_t = 0.0
+        self.battery_failsafe = ""
         self.say("ARMED")
         return True
 
@@ -371,6 +424,12 @@ class FlightController:
             )
             self.say(f"no {mode.value}: needs {need}")
             return
+        self.land_forced = False  # as ArduPilot: a mode change takes over from a failsafe
+        if self.mode is FlightMode.GUIDED and mode in CLIMB_RATE_MODES and self.auto is None:
+            # GUIDED flies climb rates and never moves the altitude target: hold where it
+            # is, not where GUIDED started (from 6.9 m it sank back to 3 m, from a GUIDED
+            # takeoff it would have sunk to the floor).
+            self.z_target = state.position[2]
         # The velocity integrator holds the wind (and, in GUIDED, the drag at the speed it
         # flies; LOITER feeds that forward instead). Between the two it carries over, the
         # drag moved in or out of it, so neither the wind estimate is lost nor the drag
@@ -392,9 +451,12 @@ class FlightController:
                 self.vel_i = self.vel_i - drag_i
             else:
                 self.vel_i[:] = 0.0
-        if mode in CLIMB_RATE_MODES:
+        if mode in CLIMB_RATE_MODES and self.mode not in CLIMB_RATE_MODES:
+            # From ANGLE / ACRO: hold where it is. Between ALT_HOLD, LOITER and GUIDED the
+            # altitude target and a takeoff / landing carry over (a takeoff to 6 m that
+            # drops from LOITER to ALT_HOLD still goes to 6 m).
             self.z_target = state.position[2]
-            if self.mode not in CLIMB_RATE_MODES and self.gains.vz_ki:
+            if self.gains.vz_ki:
                 # Bumpless transfer from ANGLE: choose the integrator so that the first
                 # command (setpoint 0, so error = -vz) gives the thrust we have now.
                 # Between ALT_HOLD, LOITER and GUIDED the loop is the same: keep it.
@@ -416,7 +478,26 @@ class FlightController:
         self.say(f"mode {mode.value}")
 
     def set_velocity(self, sp: VelocitySetpoint) -> None:
-        """Companion-computer command; only acted on in GUIDED mode."""
+        """Companion-computer command; only acted on in GUIDED mode. A non-finite one is
+        refused (one NaN in an integrator would never leave it), the rest clamped to the
+        drone's limits, as PX4 does with offboard setpoints."""
+        vals = (sp.vx, sp.vy, sp.vz, sp.yaw_rate)
+        if not all(math.isfinite(x) for x in vals):
+            self.say("guided: refused a non-finite setpoint")
+            return
+        lim = self.limits
+        vx, vy = sp.vx, sp.vy
+        n = math.hypot(vx, vy)
+        if n > GUIDED_MAX_XY_MPS:
+            vx, vy = vx * GUIDED_MAX_XY_MPS / n, vy * GUIDED_MAX_XY_MPS / n
+        yaw_max = math.radians(lim.max_yaw_rate_dps)
+        sp = VelocitySetpoint(
+            vx,
+            vy,
+            clamp(sp.vz, -lim.max_descent_mps, lim.max_climb_mps),
+            clamp(sp.yaw_rate, -yaw_max, yaw_max),
+            time=sp.time,
+        )
         self.guided_sp = sp
         if self._guided_timed_out:
             self._guided_timed_out = False
@@ -436,15 +517,21 @@ class FlightController:
         self.auto = "takeoff"
         self.say(f"takeoff to {alt:.1f} m")
 
-    def land(self, state: DroneState) -> None:
+    def land(self, state: DroneState, forced: bool = False) -> None:
+        """``forced``: a failsafe's landing, which the throttle stick cannot cancel (only a
+        mode change can, as ArduPilot's)."""
         if not self.armed:
             return
         if FlightMode.ALT_HOLD not in self.available_modes:
             self.say("no auto landing without an altitude sensor")
             return
         if self.mode not in (FlightMode.ALT_HOLD, FlightMode.LOITER):
-            self.set_mode(FlightMode.ALT_HOLD, state)
+            # As ArduPilot's LAND: hold the position on the way down when there is a
+            # velocity source (from GUIDED in a 5 m/s wind, ALT_HOLD drifted 34 m).
+            loiter = FlightMode.LOITER in self.available_modes
+            self.set_mode(FlightMode.LOITER if loiter else FlightMode.ALT_HOLD, state)
         self.auto = "land"
+        self.land_forced = forced
         self.say("landing")
 
     # ---- control loop ------------------------------------------------------------------
@@ -463,6 +550,7 @@ class FlightController:
         voltage = state.battery_voltage
         _, f_max = self.mixer.thrust_limits(voltage)
         max_collective = n * f_max
+        self._battery_failsafe(state, dt)
 
         roll_sp, pitch_sp, yaw_rate_sp = self._stick_attitude(sticks)
         rates = None
@@ -545,6 +633,27 @@ class FlightController:
             "tilt_sp": None if rates is not None else (roll_sp, pitch_sp),
         }
         return throttle
+
+    def _battery_failsafe(self, state, dt) -> None:
+        """Low: say so (once). Critical: land where it is (in any mode that can), as
+        ArduPilot's BATT_FS_CRT_ACT = Land. Both need the level held for BATT_TIMER_S, so a
+        punch-out's sag does not trigger them."""
+        if self.landed:
+            return
+        cell_v = state.battery_voltage / self.cfg.battery.cells
+        chem = self.cfg.battery.chemistry
+        self._batt_low_t = self._batt_low_t + dt if cell_v < BATT_LOW_V[chem] else 0.0
+        self._batt_crit_t = self._batt_crit_t + dt if cell_v < BATT_CRIT_V[chem] else 0.0
+        if self._batt_crit_t > BATT_TIMER_S and self.battery_failsafe != "critical":
+            self.battery_failsafe = "critical"
+            if FlightMode.ALT_HOLD in self.available_modes and self.auto != "land":
+                self.say(f"battery critical ({cell_v:.2f} V per cell): landing")
+                self.land(state, forced=True)
+            else:
+                self.say(f"battery critical ({cell_v:.2f} V per cell): land now")
+        elif self._batt_low_t > BATT_TIMER_S and not self.battery_failsafe:
+            self.battery_failsafe = "low"
+            self.say(f"battery low ({cell_v:.2f} V per cell)")
 
     def _crash_check(self, state, roll_sp, pitch_sp, dt) -> bool:
         """ArduPilot's crash check (see CRASH_CHECK_S). True when it disarmed."""
@@ -648,7 +757,9 @@ class FlightController:
         lim, g = self.limits, self.gains
         z, _vz = state.position[2], state.velocity[2]
         s = (sticks.throttle - 0.5) * 2.0
-        pilot_active = abs(s) > THROTTLE_DEADBAND
+        # In a failsafe's landing the throttle is ignored: from ANGLE at 0.62 it cancelled
+        # the battery landing at once and climbed on to 67 m at 2.5 V per cell.
+        pilot_active = abs(s) > THROTTLE_DEADBAND and not (self.auto == "land" and self.land_forced)
         if pilot_active and self.auto is not None:
             self.say(f"{self.auto} cancelled by pilot")
             self.auto = None
@@ -678,9 +789,15 @@ class FlightController:
             if vz_sp > 0.2 or self.auto == "takeoff":
                 self.landed = False
                 self.vz_i = 0.0
+                self._disarm_timer = 0.0
+                self._omega_prev = None  # the D term's memory is from the touchdown
             else:
                 self.vz_i = 0.0
                 self.z_target = z
+                if not guided:  # ALT_HOLD / LOITER on the ground, stick not up: disarm
+                    self._disarm_timer += dt
+                    if self._disarm_timer > DISARM_DELAY_S:
+                        self.disarm("auto (landed)")
                 return 0.0, True
 
         err = vz_sp - vz
@@ -702,7 +819,15 @@ class FlightController:
         still = abs(vz) < V_STILL
         blocked = self._descend_t > 0.5 and still and need < 0.9 * self.weight
         idle = vz_sp <= 0.0 and still and need < 0.6 * self.weight
-        if near_ground and (blocked or idle):
+        # A drone leaning into a strong wind also needs less than its weight and does not
+        # sink (the tilted thrust and the wind's lift carry it): without this it was called
+        # landed at 8-20 m and disarmed. On its legs it stands level.
+        # Only away from home height: on the ground a drone resting tilted (a dock's lip, a
+        # slope) must still count as landed, or it never disarms and the 35 deg tip-over
+        # check below never runs.
+        level = state.rotation[2, 2] > math.cos(math.radians(LAND_DETECT_MAX_TILT_DEG))
+        low = z - self.home_z < LAND_DETECT_TILT_FREE_M
+        if near_ground and (level or low) and (blocked or idle):
             self._landed_timer += dt
         else:
             self._landed_timer = max(0.0, self._landed_timer - 2 * dt)
@@ -764,7 +889,8 @@ class FlightController:
         a firm stop, not a jolt. The drone flies that speed (with the acceleration as a
         feed-forward) plus a pull towards the spot, so it stops where the spot stops
         instead of overshooting and coming back. The spot stays within a leash of the
-        drone: a wall or a gust does not wind it up. Positions are the estimate's: with
+        drone: a wall does not wind it up (pushed against the leash, the integrator stops;
+        with the sticks centred it still learns the wind). Positions are the estimate's: with
         optical flow the held spot drifts with the flow's dead reckoning, as on a real
         drone."""
         lim = self.limits
@@ -779,7 +905,8 @@ class FlightController:
         yaw = state.euler[2]
         fwd = np.array([math.cos(yaw), math.sin(yaw)])
         right = np.array([math.sin(yaw), -math.cos(yaw)])
-        if max(abs(sticks.roll), abs(sticks.pitch)) > LOITER_DEADBAND:
+        pushing = max(abs(sticks.roll), abs(sticks.pitch)) > LOITER_DEADBAND
+        if pushing:
             want = lim.loiter_speed_mps * (sticks.pitch * fwd + sticks.roll * right)
             n = float(np.linalg.norm(want))
             if n > lim.loiter_speed_mps:  # a diagonal is no faster than straight
@@ -814,7 +941,13 @@ class FlightController:
         # stop, and the drone would overshoot and creep back.
         accel_ff = accel_ff + ROTOR_DRAG * G * self.loiter_v
         sp = VelocitySetpoint(float(v_sp[0]), float(v_sp[1]), time=state.time)
-        return self._velocity_to_tilt(state, sp, dt, active=not leashed, accel_ff=accel_ff)
+        # At the leash with the stick pushed, something holds it back (a wall, a branch):
+        # do not learn that, or it lurches off when freed. At the leash with the sticks
+        # centred it is the wind it has not learned yet: learn it (frozen, a 6 m/s wind
+        # kept the 5" leashed and drifting 0.27 m/s for good).
+        return self._velocity_to_tilt(
+            state, sp, dt, active=not (leashed and pushing), accel_ff=accel_ff
+        )
 
     def _guided_setpoint(self, state) -> VelocitySetpoint:
         sp = self.guided_sp
@@ -838,12 +971,22 @@ class FlightController:
         g = self.gains
         max_tilt = math.radians(self.limits.max_angle_deg)
         err = np.array([sp.vx, sp.vy]) - state.velocity[:2]
-        if active:  # the integrator learns the wind; capped at ~0.35 g
-            self.vel_i = clip(self.vel_i + err * dt, -3.5 / g.vel_ki, 3.5 / g.vel_ki)
+        a_max = G * math.tan(max_tilt)
+        if not np.all(np.isfinite(self.vel_i)):
+            self.vel_i = np.zeros(2)
+        if active:
+            # The integrator learns the wind, up to what the tilt can hold against (it was
+            # capped at 0.35 g, ~20 deg: a 14 m/s wind then blew the 5" away at 23 deg
+            # of its 35). It stops growing while the output is saturated (anti-windup).
+            out = g.vel_kp * err + g.vel_ki * self.vel_i
+            if accel_ff is not None:
+                out = out + accel_ff
+            if float(np.linalg.norm(out)) < a_max or float(out @ err) < 0:
+                cap = a_max / g.vel_ki
+                self.vel_i = clip(self.vel_i + err * dt, -cap, cap)
         accel = g.vel_kp * err + g.vel_ki * self.vel_i
         if accel_ff is not None:
             accel = accel + accel_ff
-        a_max = G * math.tan(max_tilt)
         norm = float(np.linalg.norm(accel))
         if norm > a_max:
             accel *= a_max / norm
@@ -875,5 +1018,11 @@ class FlightController:
         kp = np.array([g.rate_kp, g.rate_kp, g.yaw_kp])
         ki = np.array([g.rate_ki, g.rate_ki, g.yaw_ki])
         alpha = kp * err + ki * self.rate_i
+        if g.rate_kd:
+            if self._omega_prev is not None and dt > 0:
+                k = dt / (dt + 1.0 / (2 * math.pi * D_LPF_HZ))
+                self._d_f = self._d_f + k * ((omega - self._omega_prev) / dt - self._d_f)
+            self._omega_prev = np.array(omega, float)
+            alpha[:2] = alpha[:2] - g.rate_kd * self._d_f[:2]
         torque = self.inertia * alpha + cross3(omega, self.inertia * omega)
         return torque, rate_sp

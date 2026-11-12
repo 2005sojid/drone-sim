@@ -412,6 +412,12 @@ class BoardPreset:
     firmware: str
     regulator: str  # what the usual board carries
     source: str = ""
+    # A pin map that keeps off the pins the chip needs at boot (strapping), the flash and
+    # PSRAM pins, input-only pins and the USB / console UART, from Espressif's datasheets.
+    # Battery voltage goes to an ADC1 pin: ADC2 cannot be read while Wi-Fi is on. Not tried
+    # on a board yet: check it against your board's own pinout.
+    pins: tuple[tuple[str, str], ...] = ()
+    avoid: tuple[tuple[str, str], ...] = ()  # (pins, why) - why is a key of PIN_REASONS
 
 
 BOARDS: dict[str, BoardPreset] = {
@@ -424,6 +430,18 @@ BOARDS: dict[str, BoardPreset] = {
         "esp-fc, ESP-Drone",
         "ams1117",
         "[DS] ESP32: VDD 3.0-3.6 V, TX 240 mA, RF calibration up to 500 mA; mass [E]",
+        pins=(
+            ("motors", "25, 26, 27, 33"),
+            ("IMU I2C SDA / SCL", "21 / 22"),
+            ("battery voltage (ADC1)", "34"),
+            ("receiver (UART2 RX)", "16"),
+        ),
+        avoid=(
+            ("0, 2, 5, 12, 15", "strapping"),
+            ("6-11", "flash"),
+            ("34-39", "input_only"),
+            ("1, 3", "uart0"),
+        ),
     ),
     "esp32_s3_devkit": BoardPreset(
         "ESP32-S3 DevKitC",
@@ -434,6 +452,19 @@ BOARDS: dict[str, BoardPreset] = {
         "esp-fc, ESP-Drone",
         "ams1117",
         "[DS] ESP32-S3: TX up to 340 mA; mass [E]",
+        pins=(
+            ("motors", "4, 5, 6, 7"),
+            ("IMU I2C SDA / SCL", "8 / 9"),
+            ("battery voltage (ADC1)", "1"),
+            ("receiver (UART1 RX)", "18"),
+        ),
+        avoid=(
+            ("0, 3, 45, 46", "strapping"),
+            ("26-32", "flash"),
+            ("33-37", "psram"),
+            ("19, 20", "usb"),
+            ("43, 44", "uart0"),
+        ),
     ),
     "esp32_s3_mini": BoardPreset(
         "ESP32-S3 SuperMini",
@@ -444,6 +475,13 @@ BOARDS: dict[str, BoardPreset] = {
         "esp-fc",
         "me6211",
         "[DS] ESP32-S3; board mass and regulator [E] (check the chip on yours)",
+        pins=(
+            ("motors", "4, 5, 6, 7"),
+            ("IMU I2C SDA / SCL", "8 / 9"),
+            ("battery voltage (ADC1)", "1"),
+            ("receiver (UART1 RX)", "13"),
+        ),
+        avoid=(("0, 3, 45, 46", "strapping"), ("19, 20", "usb"), ("43, 44", "uart0")),
     ),
     "esp32_c3_mini": BoardPreset(
         "ESP32-C3 SuperMini",
@@ -454,9 +492,81 @@ BOARDS: dict[str, BoardPreset] = {
         "esp-fc (experimental on C3)",
         "me6211",
         "[DS] ESP32-C3: 6 LEDC channels; esp-fc support experimental",
+        pins=(
+            ("motors", "3, 4, 5, 6"),
+            ("IMU I2C SDA / SCL", "7 / 10"),
+            ("battery voltage (ADC1)", "0"),
+            ("receiver (UART RX)", "20"),
+        ),
+        avoid=(("2, 8, 9", "strapping"), ("18, 19", "usb"), ("11-17", "flash")),
     ),
 }
 CELL_FULL_V = 4.2  # a charged LiPo / Li-ion cell
+PIN_REASONS = {
+    "strapping": (
+        "read at boot: a pull-up / pull-down or a load there stops it booting",
+        "читаются при загрузке: подтяжка или нагрузка на них мешает загрузиться",
+    ),
+    "flash": ("wired to the flash chip", "заняты флеш-памятью"),
+    "psram": (
+        "wired to the octal PSRAM (N8R8 / N16R8 modules)",
+        "заняты PSRAM (модули N8R8 / N16R8)",
+    ),
+    "input_only": (
+        "input only: fine for the battery ADC, not for motors or I2C",
+        "только вход: годятся для АЦП батареи, но не для моторов и I2C",
+    ),
+    "usb": ("USB D- / D+", "USB D- / D+"),
+    "uart0": ("the USB serial console (TX / RX)", "консоль USB-UART (TX / RX)"),
+}
+# ESP32 ADC with 11-12 dB attenuation is linear up to ~2.45 V (classic) - 2.9 V (S3) [DS]:
+# a divider that brings a full pack to this or below.
+ADC_MAX_V = 2.4
+E12_KOHM = (10, 12, 15, 18, 22, 27, 33, 39, 47, 56, 68, 82, 100, 120, 150, 180, 220)
+# Connector ratings: continuous A, burst A [S AMASS ratings; JST-PH 2 A per contact].
+CONNECTORS = (
+    ("JST-PH 2.0", 2.0, 3.0),
+    ("XT30", 15.0, 30.0),
+    ("XT60", 30.0, 60.0),
+    ("XT90", 45.0, 90.0),
+)
+# Silicone hook-up wire on a short run: continuous amps by AWG [E, hobby / chassis-wiring
+# tables; bursts of ~1.5x are fine for seconds].
+WIRE_AWG_A = ((26, 3.0), (24, 5.0), (22, 7.0), (20, 11.0), (18, 16.0), (16, 22.0),
+              (14, 32.0), (12, 41.0), (10, 55.0))  # fmt: skip
+WIRE_BURST = 1.5
+
+
+def divider_kohm(cells: int) -> tuple[int, int]:
+    """(top, bottom) kOhm of a battery-voltage divider: 100 k on top (more from 8S up), the
+    largest E12 bottom that keeps a full pack at or under ADC_MAX_V."""
+    full = CELL_FULL_V * cells
+    for top in (100, 220, 470, 1000):
+        ok = [r for r in E12_KOHM if full * r / (top + r) <= ADC_MAX_V]
+        if ok:
+            # (From 8S no E12 value fitted under 100 k and it fell back to 10 k: 3 V.)
+            return top, max(ok)
+    raise ValueError(f"no divider for {cells} cells")
+
+
+def connector_for(cont_a: float, burst_a: float) -> str | None:
+    """The smallest connector whose ratings cover the hover (continuous) and full-throttle
+    (burst) currents; None above an XT90."""
+    for name, cont, burst in CONNECTORS:
+        if cont >= cont_a and burst >= burst_a:
+            return name
+    return None
+
+
+def wire_awg(cont_a: float, burst_a: float) -> int:
+    """The thinnest AWG that carries ``cont_a`` and ``burst_a`` in bursts."""
+    need = max(cont_a, burst_a / WIRE_BURST)
+    for awg, amps in WIRE_AWG_A:
+        if amps >= need:
+            return awg
+    return WIRE_AWG_A[-1][0]
+
+
 # A linear regulator in SOT-223 / SOT-23 on a small board with no heatsink: about this
 # much heat lifts it towards its thermal shutdown [E from ~60-100 K/W on 1-2 cm2 copper].
 LINEAR_HEAT_WARN_W = 0.5
@@ -553,6 +663,7 @@ REGULATORS: dict[str, RegulatorPreset] = {
 IMUS: dict[str, tuple[str, float]] = {
     "mpu6050": ("MPU6050 (GY-521 board)", 2.0),
     "mpu6500": ("MPU6500", 1.5),
+    "mpu9250": ("MPU9250 (GY-9250 board, MPU6500 + magnetometer)", 2.0),
     "icm42688": ("ICM-42688-P", 1.0),
     "bmi160": ("BMI160", 1.0),
     "none": ("no IMU", 0.0),
@@ -568,6 +679,10 @@ LIION_CELLS = {
     "21700": {"mass_g": 70.0, "ir_mohm": 30.0, "max_mah": 5100.0},  # [DS] 50S / P50B 5000, ~70 g
 }
 GADGET_LIPO_C = 2.0  # pouch cells sold for gadgets: ~1-2 C, not rated for motors [E]
+# What a LiPo really gives without puffing, whatever the label says: budget packs labelled
+# 60-120C measure ~15-35C continuous on a discharge test (the label is a sales figure, from
+# a 1-2 s burst at best). Above this the constructor counts this, not the label. [E]
+LIPO_REAL_C_MAX = 30.0
 
 # ---- frames ----------------------------------------------------------------------------
 # Typical bare-frame mass at 250 mm wheelbase, scaled by (wheelbase / 250)^1.6 [E]:

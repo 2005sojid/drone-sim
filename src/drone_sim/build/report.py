@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import math
 
+from drone_sim.build import parts
 from drone_sim.build.analysis import FlightResult, Spread, Spreads
 from drone_sim.build.assemble import Assembly
 from drone_sim.build.checks import Check, verdict
@@ -24,7 +25,7 @@ def _rng(s: Spread, fmt: str = "{:.1f}", scale: float = 1.0) -> str:
     return f"{fmt.format(s.p10 * scale)}-{fmt.format(s.p90 * scale)}"
 
 
-def shopping_list(asm: Assembly, lang: str) -> list[str]:
+def shopping_list(asm: Assembly, lang: str, nominal: Performance | None = None) -> list[str]:
     s, n, t = asm.spec, asm.n_motors, (lambda en, ru: _t(lang, en, ru))
     m, p, b, drv = s.motor, s.propeller, s.battery, asm.driver
     lines = []
@@ -56,10 +57,18 @@ def shopping_list(asm: Assembly, lang: str) -> list[str]:
             t(
                 f"{n} x logic-level N-MOSFET: Vgs(th) max <= 1.5 V, Rds(on) <= 50 mOhm at 2.5 V, "
                 f">= {asm.facts.get('mosfet_rating_a', 3)} A continuous (AO3400 / SI2302 class) + {n} Schottky diodes "
-                "(SS14 / 1N5819) + 10 kOhm gate pull-downs",
+                "(SS14 / 1N5819) + 10 kOhm gate pull-downs + 47-100 Ohm gate resistors",
                 f"{n} x логический N-MOSFET: Vgs(th) max <= 1,5 В, Rds(on) <= 50 мОм при 2,5 В, "
                 f">= {asm.facts.get('mosfet_rating_a', 3)} А длительно (класс AO3400 / SI2302) + {n} диода Шоттки "
-                "(SS14 / 1N5819) + подтяжки затвора 10 кОм к земле",
+                "(SS14 / 1N5819) + подтяжки затвора 10 кОм к земле + резисторы в затвор 47-100 Ом",
+            )
+        )
+        lines.append(
+            t(
+                "(set the motor PWM to 16-32 kHz, ESP32 LEDC at 10-11 bits: Arduino's ~1 kHz "
+                "default whines and ripples the motor current)",
+                "(ШИМ моторов 16-32 кГц, LEDC в ESP32 на 10-11 бит: ~1 кГц по умолчанию в "
+                "Arduino пищит и даёт пульсации тока мотора)",
             )
         )
     elif drv.kind == "h_bridge":
@@ -75,12 +84,29 @@ def shopping_list(asm: Assembly, lang: str) -> list[str]:
         )
     if b.chemistry == "lipo":
         c = f"{b.c_rating:g}C" if b.c_rating else t("C rating >= 20C", "C-рейтинг >= 20C")
+        cap = b.capacity_mah * b.parallel
+        if b.cells == 1:
+            # TP4056: I = 1200 / R_PROG(kOhm) mA [DS]; modules ship with 1.2 k = 1 A.
+            r_prog = 1200 / min(cap, 1000)
+            charger_en = (
+                f"a TP4056 module with the DW01 protection chip, its R_PROG changed to "
+                f"~{r_prog:.1f} kOhm for {min(cap, 1000):.0f} mA (1C; modules come set to 1 A)"
+            )
+            charger_ru = (
+                f"модуль TP4056 с защитой DW01, R_PROG заменить на ~{r_prog:.1f} кОм "
+                f"для {min(cap, 1000):.0f} мА (1C; модули продаются на 1 А)"
+            )
+        else:
+            charger_en = (
+                f"a balance charger for {b.cells}S, charging at 1C ({cap / 1000:.1f} A) or less"
+            )
+            charger_ru = (
+                f"зарядка с балансиром для {b.cells}S, ток 1C ({cap / 1000:.1f} А) или меньше"
+            )
         lines.append(
             t(
-                f"LiPo {b.cells}S {b.capacity_mah * b.parallel:g} mAh {c} (+ a charger for {b.cells}S"
-                f"{': a TP4056 module is enough for 1S' if b.cells == 1 else ' with balancing'})",
-                f"LiPo {b.cells}S {b.capacity_mah * b.parallel:g} мА·ч {c} (+ зарядка для {b.cells}S"
-                f"{': для 1S хватит модуля TP4056' if b.cells == 1 else ' с балансиром'})",
+                f"LiPo {b.cells}S {cap:g} mAh {c} (+ {charger_en}; a LiPo bag)",
+                f"LiPo {b.cells}S {cap:g} мА·ч {c} (+ {charger_ru}; сумка для LiPo)",
             )
         )
     else:
@@ -109,13 +135,110 @@ def shopping_list(asm: Assembly, lang: str) -> list[str]:
         lines.append(t("barometer (BMP280 class)", "барометр (класс BMP280)"))
     for e in s.extras:
         lines.append(e.name)
+    top, bottom = parts.divider_kohm(b.cells)
+    adc = dict(asm.board.pins).get("battery voltage (ADC1)")
     lines.append(
         t(
-            "wires, connectors, solder, a scale to weigh everything",
-            "провода, разъёмы, припой, весы, чтобы всё взвесить",
+            f"battery-voltage divider: {top} k + {bottom} k (+ 100 nF across the {bottom} k) to "
+            f"{'GPIO' + adc if adc else 'an ADC1 pin'}: without it nothing warns of an empty pack",
+            f"делитель напряжения батареи: {top} к + {bottom} к (+ 100 нФ параллельно {bottom} к) на "
+            f"{'GPIO' + adc if adc else 'вывод ADC1'}: без него о пустой батарее ничто не предупредит",
+        )
+    )
+    if nominal is not None and nominal.thrust_to_weight >= 1.0:
+        main = parts.connector_for(nominal.hover_current_a, nominal.max_current_a)
+        awg = parts.wire_awg(nominal.hover_current_a, nominal.max_current_a)
+        per = nominal.max_motor_current_a
+        awg_m = parts.wire_awg(nominal.hover_current_a / n, per)
+        if main == "XT30" and b.cells == 1:
+            main = t(
+                "XT30 (or the lighter BT2.0 made for 1S)", "XT30 (или более лёгкий BT2.0 для 1S)"
+            )
+        lines.append(
+            t(
+                f"battery connector: {main or 'two XT90s / bolted'} "
+                f"(hover {nominal.hover_current_a:.1f} A, full throttle {nominal.max_current_a:.0f} A); "
+                f"main leads {awg} AWG, motor / driver leads {awg_m} AWG, silicone wire",
+                f"разъём батареи: {main or 'два XT90 или на болтах'} "
+                f"(висение {nominal.hover_current_a:.1f} А, полный газ {nominal.max_current_a:.0f} А); "
+                f"силовые провода {awg} AWG, к моторам и драйверам {awg_m} AWG, в силиконе",
+            )
+        )
+    # Rated ~2x the full pack for the spikes (a 35 V part on 6S, 25.2 V, was thin).
+    v_cap = next(
+        v for v in (16, 25, 35, 50, 63, 100, 160) if v >= 1.9 * parts.CELL_FULL_V * b.cells
+    )
+    lines.append(
+        t(
+            f"a low-ESR capacitor at the drivers' power input ({'470' if drv.kind == 'esc' else '220'} uF, "
+            f">= {v_cap} V): it soaks up the switching spikes",
+            f"конденсатор с низким ESR на входе питания драйверов ({'470' if drv.kind == 'esc' else '220'} мкФ, "
+            f">= {v_cap} В): гасит выбросы от переключений",
+        )
+    )
+    lines.append(
+        t(
+            "a smoke stopper or a fuse for the first power-up; solder, a scale to weigh everything",
+            "«стоп-дым» (smoke stopper) или предохранитель на первое включение; припой, весы, "
+            "чтобы всё взвесить",
         )
     )
     return lines
+
+
+def pin_map(asm: Assembly, lang: str) -> list[str]:
+    """Which ESP32 pins for what, and which to keep free (from the datasheets)."""
+    board, t = asm.board, (lambda en, ru: _t(lang, en, ru))
+    if not board.pins:
+        return []
+    L = ["", t(f"Pin map for the {board.label} (from Espressif's datasheets; check it against "
+               "your board's pinout - not tried on a board yet)",
+               f"Выводы для {board.label} (по даташитам Espressif; сверьте с распиновкой своей "
+               "платы — на плате ещё не проверялось)")]  # fmt: skip
+    names_ru = {"motors": "моторы", "IMU I2C SDA / SCL": "IMU, I2C SDA / SCL",
+                "battery voltage (ADC1)": "напряжение батареи (ADC1)"}  # fmt: skip
+    for role, gpio in board.pins:
+        name = names_ru.get(role, role.replace("receiver", "приёмник")) if lang == "ru" else role
+        L.append(f"  {name:<34} GPIO {gpio}")
+    for gpio, why in board.avoid:
+        en, ru = parts.PIN_REASONS[why]
+        verb_en = "for inputs only" if why == "input_only" else "keep free"
+        verb_ru = "только для входов" if why == "input_only" else "не занимать"
+        L.append("  " + t(f"{verb_en}: GPIO {gpio} - {en}", f"{verb_ru}: GPIO {gpio} — {ru}"))
+    return L
+
+
+def safety(asm: Assembly, lang: str) -> list[str]:
+    """What to do before the first power-up and with the LiPo (docs/build-safely.md)."""
+    t = lambda en, ru: _t(lang, en, ru)  # noqa: E731
+    b, c = asm.spec.battery, asm.spec.controller
+    L = ["", t("Before the first power-up (docs/build-safely.md)",
+               "Перед первым включением (docs/build-safely.ru.md)")]  # fmt: skip
+    items = [
+        t("props OFF until the motor directions, the ESC calibration and the failsafe are checked",
+          "винты СНЯТЫ, пока не проверены направления моторов, калибровка ESC и failsafe"),
+        t("the first power-up through a smoke stopper or a fuse; a hand on the plug",
+          "первое включение через «стоп-дым» или предохранитель, рука на разъёме"),
+        t("the board from USB or from the battery, never both at once (USB back-feeds the pack)",
+          "плата от USB или от батареи, не от обоих сразу (USB подаёт напряжение в батарею)"),
+    ]  # fmt: skip
+    if c.powered_from == "bec":
+        items.append(t("only one ESC's red BEC wire to the board: pull the red wire out of the "
+                       "other ESCs' signal plugs",
+                       "к плате — красный провод BEC только одного ESC: у остальных ESC красный "
+                       "провод из сигнального разъёма вынуть"))  # fmt: skip
+    if b.chemistry == "lipo":
+        items += [
+            t("LiPo: charge at 1C or less, never unattended, in a LiPo bag on a non-flammable "
+              "surface; store at 3.8 V per cell; land at 3.5 V per cell under load; a puffed or "
+              "punctured pack is retired",
+              "LiPo: заряжать током 1C или меньше, не оставлять без присмотра, в сумке для LiPo "
+              "на негорючей поверхности; хранить при 3,8 В на банку; садиться при 3,5 В на банку "
+              "под нагрузкой; вздутую или пробитую батарею — в утиль"),
+        ]  # fmt: skip
+    items.append(t("the first hover tied down or in a net, nobody in the prop plane, eyes protected",
+                   "первое висение на привязи или в сетке, никого в плоскости винтов, очки"))  # fmt: skip
+    return L + [f"  - {s}" for s in items]
 
 
 def _numbers(nominal: Performance, sp: Spreads, t) -> list[str]:
@@ -213,7 +336,9 @@ def format_build_report(
         if not e.given:
             L.append(f"  {key:<22} {e.value:10.4g}  ±{e.rel * 100:.0f} %  {e.note}")
     L += ["", t("Shopping list (by characteristics)", "Список покупок (по характеристикам)")]
-    L += [f"  - {line}" for line in shopping_list(asm, lang)]
+    L += [f"  - {line}" for line in shopping_list(asm, lang, nominal)]
+    L += pin_map(asm, lang)
+    L += safety(asm, lang)
     if profile_path:
         L += [
             "",

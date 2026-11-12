@@ -157,9 +157,11 @@ def test_a_hover_over_a_table_needs_less_throttle(cfg):
     lifts, heights = [], []
     for x in (0.0, 2.0):
         sim.reset()
-        sim.data.qpos[:3] = (x, 0.0, 0.75 + above)
-        mujoco.mj_forward(sim.model, sim.data)
-        for _ in range(20):  # 40 ms: it barely moves
+        steps = int(8 * cfg.motor.time_constant / sim.dt) + 1  # the motors settle
+        for _ in range(steps):  # held in place (a hand on a test stand)
+            sim.data.qpos[:3] = (x, 0.0, 0.75 + above)
+            sim.data.qvel[:] = 0.0
+            mujoco.mj_forward(sim.model, sim.data)
             sim.step(np.full(sim.n, 0.5))
         lifts.append(sim.thrusts.sum())
         heights.append(float(sim.data.qpos[2]))

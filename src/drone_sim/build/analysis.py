@@ -148,16 +148,30 @@ class _TestPilot:
 
 
 HALF_PACK_SOC = 0.5  # the second test sortie starts here
+# The test flight is not flown by a controller that knows the drone exactly, in still air:
+# the real one is tuned from guessed mass, inertia and thrust, and flies in a draught.
+TEST_MODEL_ERROR = 0.15  # each of mass, inertia, thrust off by up to +-15 %
+TEST_WIND_MPS = 2.0  # a light breeze outdoors, a fan or a draught indoors
 
 
-def flight_test(cfg, seed: int = 0, wind_mps: float = 0.0, ambient_c: float = 25.0):
+def flight_test(
+    cfg,
+    seed: int = 0,
+    wind_mps: float = TEST_WIND_MPS,
+    ambient_c: float = 25.0,
+    model_error: float = TEST_MODEL_ERROR,
+):
     """Take off, hover, do roll / pitch / yaw moves, land; then take off again on a
-    half-drained pack and hover. Realistic sensors."""
-    from drone_sim.fc.controller import FlightMode, Sticks
+    half-drained pack and hover. Realistic sensors, a breeze, and a flight controller
+    whose model of the drone is off by up to ``model_error``."""
+    from drone_sim.fc.controller import FlightMode, ModelError, Sticks
     from drone_sim.physics.wind import WindConfig
     from drone_sim.vehicle import Vehicle
 
-    v = Vehicle(cfg, wind=WindConfig(speed_mps=wind_mps), seed=seed, ambient_c=ambient_c)
+    err = ModelError.random(model_error, seed) if model_error else None
+    v = Vehicle(
+        cfg, wind=WindConfig(speed_mps=wind_mps), seed=seed, ambient_c=ambient_c, model_error=err
+    )
     alt_hold = FlightMode.ALT_HOLD in v.fc.available_modes
     pilot = _TestPilot(v.dt)
     target = 1.0
@@ -222,7 +236,13 @@ def flight_test(cfg, seed: int = 0, wind_mps: float = 0.0, ambient_c: float = 25
     if reached and not crashed:
         # Second sortie: the same drone halfway through its pack. The battery sags more as it
         # drains, so a supply that is fine on a fresh pack can reset the controller here.
-        v = Vehicle(cfg, wind=WindConfig(speed_mps=wind_mps), seed=seed + 1, ambient_c=ambient_c)
+        v = Vehicle(
+            cfg,
+            wind=WindConfig(speed_mps=wind_mps),
+            seed=seed + 1,
+            ambient_c=ambient_c,
+            model_error=err,
+        )
         v.sim.battery.soc = HALF_PACK_SOC
         pilot, target = _TestPilot(v.dt), 1.0
         late_ok = lift_off() and fly(8.0)
@@ -250,7 +270,9 @@ def flight_test(cfg, seed: int = 0, wind_mps: float = 0.0, ambient_c: float = 25
         problems.append(f"motors out of headroom {sat_share:.0%} of the hover")
     return FlightResult(
         passed=not problems,
-        mode="ALT_HOLD (auto)" if alt_hold else "ANGLE (test pilot on the throttle)",
+        mode=("ALT_HOLD (auto)" if alt_hold else "ANGLE (test pilot on the throttle)")
+        + (f", {wind_mps:g} m/s wind" if wind_mps else "")
+        + (f", FC model off by up to {model_error:.0%}" if model_error else ""),
         reached_altitude=reached,
         crashed=crashed,
         crash_reason=crash_reason,

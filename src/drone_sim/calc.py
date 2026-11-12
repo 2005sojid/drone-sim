@@ -35,6 +35,7 @@ class Performance:
     hover_esc_loss_w: float  # all ESCs
     max_current_a: float  # whole drone at full throttle, fresh pack
     max_motor_current_a: float  # one motor at full throttle
+    full_cell_v: float  # per-cell voltage at full throttle on a fresh pack (the sag)
     avionics_power_w: float
     flight_time_min: float
     flight_end: str  # why the hover flight ended
@@ -208,6 +209,7 @@ def analyze(cfg: DroneConfig, ambient_c: float = 25.0) -> Performance:
         hover_esc_loss_w=cfg.motor_count * hover_op["esc_loss_w"],
         max_current_a=max_current,
         max_motor_current_a=i_motor,
+        full_cell_v=max_v / cells,
         avionics_power_w=cfg.avionics_power_w,
         flight_time_min=seconds / 60,
         flight_end=end_reason,

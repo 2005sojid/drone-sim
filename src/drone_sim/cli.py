@@ -194,6 +194,9 @@ def cmd_land(args: argparse.Namespace) -> int:
             f"  time   mean {t.mean():.1f} s, energy mean "
             f"{np.mean([r.energy_mah for r in reports]):.0f} mAh"
         )
+    if not any(r.landed for r in reports):  # so scripts/check.py's smoke landing can fail
+        print("no run landed")
+        return 3
     return 0
 
 

@@ -199,7 +199,7 @@ that is what the maker says its drone achieves, not what the dock requires. See
 
 | Gap | Real test | Cost |
 |---|---|---|
-| Flight time of a cheap A2212 build (±25 %, likely optimistic) | one motor + prop + ESC + pack on a kitchen scale, multimeter in series: thrust and current at 4–5 throttle steps | parts of the build + a ~10 USD scale |
+| Flight time of a cheap A2212 build (±25 %, likely optimistic) | one motor + prop + ESC + pack on a kitchen scale, an inline RC wattmeter (a multimeter's fused 10 A range is too little for 10–15 A): thrust and current at 4–5 throttle steps, see [build-safely.md](build-safely.md#6-the-bench-test-a-wattmeter-not-a-multimeter) | parts of the build + a ~10 USD scale + a ~10 USD wattmeter |
 | Network time on our own model, int8 accuracy | an ESP32-S3 camera board (XIAO ESP32S3 Sense or ESP32-S3-CAM) running the model | 10–15 USD |
 | Wi-Fi video latency | the same board streaming to the PC, a phone stopwatch filmed through it | 0 |
 | Flow and ToF outdoors | the flow sensor on a stick over your real landing surface | ~10 USD |

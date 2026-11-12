@@ -384,7 +384,10 @@ def _propeller(spec: BuildSpec, est: dict[str, Est], facts: dict[str, Any]) -> N
     facts["prop_pitch_in"] = pitch if pitch is not None else d_in * (0.56 if d_in < 3 else 0.45)
     facts["prop_class"] = cls
     brushed = spec.motor.type == "brushed"
-    tau = 25.0 * d_in / 1.77 if brushed else 15.0 * (d_in / 5.1) ** 1.55
+    # Brushed: from the Crazyflie 2.1's 7x16 motors with 45 mm props, 72 ms (flight-data
+    # identification, Eschmann et al. 2024; Bitcraze's step response ~73 ms) [M], scaled
+    # with the prop. Brushless: 5" class ~15 ms [E].
+    tau = 72.0 * d_in / 1.77 if brushed else 15.0 * (d_in / 5.1) ** 1.55
     est["motor_tau_ms"] = Est(tau, 0.3, "spin-up time scaled from bench-fitted rotors [E]")
 
 
@@ -416,8 +419,13 @@ def _battery(spec: BuildSpec, est: dict[str, Est], facts: dict[str, Any]) -> Non
         wh = 3.7 * b.cells * cap / 1000.0
         mass = parts.LIPO_G_PER_WH * wh + 1.5 * b.cells
         if b.c_rating is not None:
-            ir_cell *= (25.0 / b.c_rating) ** 0.3
-            imax = b.c_rating * cap / 1000.0
+            # The resistance from the C a pack really gives: a "100C" label is no lower
+            # resistance than a real 30C pack (it was 0.66x, sag ~30 % optimistic).
+            ir_cell *= (25.0 / min(b.c_rating, parts.LIPO_REAL_C_MAX)) ** 0.3
+            imax = min(b.c_rating, parts.LIPO_REAL_C_MAX) * cap / 1000.0
+            facts["battery_label_a"] = b.c_rating * cap / 1000.0
+            if b.c_rating > parts.LIPO_REAL_C_MAX:
+                notes.append("c_derated")
         else:
             # No C rating on the listing: a pouch cell made for gadgets, 1-2 C, high
             # resistance. Not for motors. [E]

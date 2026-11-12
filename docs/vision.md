@@ -81,29 +81,34 @@ within 25 cm out of 10, and the median miss.
 
 | Detector | Ground PC over Wi-Fi | + ESP32-S3 | + ESP32-P4 | + ESP32 (classic) |
 |---|---|---|---|---|
-| `aruco` (the marker) | 10/10, 4 cm | 10/10, 5 cm | 10/10, 4 cm | 10/10, 5 cm |
-| `classic-threshold` | 10/10, 9 cm | 10/10, 11 cm | 10/10, 9 cm | 10/10, 13 cm |
-| `classic-edges` | 10/10, 16 cm | 10/10, 13 cm | 8/10, 12 cm | 9/10, 13 cm |
-| `yolo-pico` | 9/10, 12 cm | 10/10, 15 cm | 10/10, 11 cm | 7/10, 21 cm (0.7 fps, 43 s) |
-| `yolo-yolo11n` | 8/10, 11 cm | 10/10, 12 cm | 10/10, 11 cm | does not fit (3.3 of 3 MB) |
+| `aruco` (the marker) | 10/10, 8 cm | 10/10, 7 cm | 10/10, 5 cm | 10/10, 7 cm |
+| `classic-threshold` | 10/10, 11 cm | 10/10, 12 cm | 10/10, 8 cm | 9/10, 11 cm |
+| `classic-edges` | 10/10, 7 cm | 10/10, 13 cm | 10/10, 11 cm | 9/10, 13 cm |
+| `yolo-pico` | 9/10, 9 cm | 10/10, 11 cm | 10/10, 10 cm | **0/10**: a frame every few seconds; still searching after 150 s, or gave up; one flew into a tree |
+| `yolo-yolo11n` | 10/10, 7 cm | 9/10, 10 cm | 10/10, 9 cm | does not fit (3.3 of 3 MB) |
 
 The bigger drones with their own computers, and wind:
 
 | Drone, detector | Calm | Wind 5 m/s |
 |---|---|---|
-| `quad5_pi5_hailo`, `aruco` | 10/10, 10 cm | 6/10, 22 cm |
-| `quad5_pi5_hailo`, `classic-threshold` | 10/10, 11 cm | |
-| `quad5_pi5_hailo`, `classic-edges` | 9/10, 16 cm | |
-| `quad5_pi5_hailo`, `yolo-pico` | 10/10, 14 cm | 2/10, 30 cm |
-| `quad5_pi5_hailo`, `yolo-yolo11n` | 10/10, 14 cm | |
-| `quad450_jetson`, `aruco` | 9/10, 8 cm | |
-| `quad450_jetson`, `classic-threshold` | 9/10, 11 cm | |
-| `quad450_jetson`, `classic-edges` | 8/10, 10 cm | |
-| `quad450_jetson`, `yolo-pico` | 10/10, 13 cm | |
+| `quad5_pi5_hailo`, `aruco` | 10/10, 7 cm | |
+| `quad5_pi5_hailo`, `classic-threshold` | 9/10, 8 cm | |
+| `quad5_pi5_hailo`, `classic-edges` | 9/10, 11 cm | |
+| `quad5_pi5_hailo`, `yolo-pico` | 9/10, 13 cm | 5/10, 22 cm |
+| `quad5_pi5_hailo`, `yolo-yolo11n` | 9/10, 11 cm | |
+| `quad450_jetson`, `aruco` | 10/10, 5 cm | |
+| `quad450_jetson`, `classic-threshold` | 10/10, 8 cm | |
+| `quad450_jetson`, `classic-edges` | 10/10, 7 cm | |
+| `quad450_jetson`, `yolo-pico` | 10/10, 12 cm | |
 | `quad450_jetson`, `yolo-yolo11n` | 10/10, 11 cm | |
-| `esp32_mini` (PC), `aruco` | | 7/10, 17 cm |
-| `esp32_mini` (PC), `classic-edges` | | 4/10, 29 cm |
-| `esp32_mini` (PC), `yolo-pico` | | 5/10, 26 cm |
+| `esp32_mini` (PC), `aruco` | | 7/10, 16 cm |
+| `esp32_mini` (PC), `classic-edges` | | 4/10, 34 cm |
+| `esp32_mini` (PC), `yolo-pico` | | 6/10, 23 cm |
+
+<sub>Measured 2026-11-12, after the audit (the micro's measured motor lag, the FC's D
+term, a rangefinder that sees the scene, no compass on the micro, the classic ESP32's
+measured network speed, Hailo's fixed time per frame). Landing with ArUco and wind:
+[precision-landing.md](precision-landing.md).</sub>
 
 Ten landings per cell (seeds 10-19: GPS error of the pad's position, sensor errors, link
 losses). Reproduce one with e.g. `drone-sim land esp32_mini --headless --runs 10 --seed 10
@@ -116,25 +121,31 @@ What it shows:
 - **The detector is not the bottleneck: the target's size is.** Classical and learned
   detectors land equally well, although one finds the pad in ~75 % of the frames and the
   other in ~95 %. A landing needs a fix a few times a second, not every frame.
-- **On the micro, ArUco lands 2-3 times more precisely** (4-5 cm against 9-16 cm, and
-  21 cm for YOLO on the classic ESP32). On the GPS quads both land 8-16 cm off: their GPS
-  velocity error dominates either way. Not
+- **In calm air the target hardly matters any more.** ArUco lands 5-8 cm off, the pad
+  7-13 cm. It used to be 4-5 against 9-16: the micro lost its edge when its motors got
+  their measured lag and it lost the compass it does not have (no single change explains
+  it; see [precision-landing.md](precision-landing.md)). On the GPS quads both land 5-13
+  cm off: their GPS velocity error dominates either way. The marker still has the
+  advantage that matters, in wind (below). Not
   because ArUco is a better detector: the 50 cm marker stays whole in the frame down to ~0.75 m, the 1.2 m
   pad only down to 1.3-1.5 m (with the 52° vertical view of the micro's and the 5"'s cameras). Below that the drone descends blind on
   its own position estimate, which drifts by a few cm/s. With ideal sensors in calm air
   (the micro, 10 landings each with `aruco`, `classic-edges`, `yolo-pico`) every one lands
   within 2 cm, which shows it is the estimate, not the vision.
 - **Wind widens the gap.** Even with ideal sensors in 5 m/s wind (the 5", 10 landings each)
-  the pad landings miss by 25 cm (`yolo-pico`) and 28 cm (`classic-threshold`) median,
-  against 8 cm for the marker: the longer blind stretch is where the
+  the pad landings miss by 24 cm (`yolo-pico`) and 28 cm (`classic-threshold`) median,
+  against 11 cm for the marker: the longer blind stretch is where the
   wind pushes the drone. The fix belongs to the target, not the detector: a small marker
   in the pad's centre (what real precision-landing pads do), or a detector for the H,
   which stays in view lower.
 - **YOLO-pico on an ESP32-S3 works.** 4-5 frames per second is enough for a slow descent.
-  On the classic ESP32 (no vector instructions, no ESP-DL) it is ~0.7 frames per second:
-  it still lands, slowly (43 s instead of 26 s), losing the pad again and again. With ~15
-  fixes per landing it is erratic: one fix more or less moves a landing by tens of cm
-  (7/10 within 25 cm, median 21 cm).
+  **On the classic ESP32 it does not.** It has no vector instructions and no ESP-DL, only
+  TensorFlow Lite Micro, at its measured speed a frame takes several seconds. In 10
+  flights it saw the pad 0-14 times in 150 s: none landed on it, three gave up and landed
+  in place, and one searched at 8 m into a tree at the field's edge (the mission does
+  not see obstacles). An earlier version of this page said "0.7 fps, still lands"; that
+  came from a rate 4.8x too fast. On a classic ESP32-CAM use a classical detector or the
+  marker.
 - **Every added board costs flight time.** The micro weighs 34 g and hovers ~5.7 min;
   with an added ESP32-S3 it is 39 g, thrust-to-weight 1.8 (below the usual 2), ~4.7 min;
   with a P4 board 44 g, 1.6, ~3.9 min. Sending the video to a PC is free in mass.
@@ -143,13 +154,13 @@ What it shows:
 
 | Board | `classic-threshold` | `classic-edges` | `yolo-pico` | `yolo-yolo11n` |
 |---|---|---|---|---|
-| ESP32 (classic, ESP32-CAM) | 218 ms (4.6 fps) | 310 ms (3.2 fps) | 1497 ms (0.7 fps) | does not fit |
+| ESP32 (classic, ESP32-CAM) | 218 ms (4.6 fps) | 310 ms (3.2 fps) | 7160 ms (0.14 fps) | does not fit |
 | ESP32-S3 | 121 ms (8.3 fps) | 172 ms (5.8 fps) | 214 ms (4.7 fps) | 475 ms (2.1 fps) |
 | ESP32-P4 | 54 ms (19 fps) | 77 ms (13 fps) | 87 ms (11.5 fps) | 154 ms (6.5 fps) |
 | Raspberry Pi Zero 2 W | 16 ms | 22 ms | 112 ms (8.9 fps) | 269 ms (3.7 fps) |
-| Pi 5 + Hailo-8L | 2.8 ms | 3.9 ms | 3.0 ms | 5.3 ms |
-| Jetson Orin Nano Super | 3.5 ms | 4.9 ms | 2.1 ms | 2.7 ms |
-| Ground PC | 0.7 ms | 1.0 ms | 1.7 ms | 2.0 ms |
+| Pi 5 + Hailo-8L | 2.8 ms | 3.9 ms | 12.0 ms | 13.5 ms |
+| Jetson Orin Nano Super | 3.5 ms | 4.9 ms | 2.5 ms | 3.0 ms |
+| Ground PC | 0.7 ms | 1.0 ms | 1.7 ms | 1.8 ms |
 
 QVGA (320x240, what the ESP32 cameras give). Where a model does not fit the memory, it
 says so.
@@ -168,11 +179,15 @@ board is busy, new frames are skipped (the "skipped (CPU busy)" count).
   22 ms). Linux boards: from their measured ArUco time.
 - **Neural networks**: milliseconds per GFLOP from Espressif's ESP-DL benchmarks (int8):
   espdet_pico 126.2 ms (S3) / 51.4 ms (P4) at 0.17 GFLOPs incl. pre/post-processing;
-  yolo11n at 320 (1.63 GFLOPs) ~991 / ~322 ms. The classic ESP32 has no ESP-DL builds;
-  TensorFlow Lite Micro person detection takes 7x as long there as on the S3 [E]. Pi Zero
-  2 W: ncnn yolo11n 320 in 519 ms. Pi 5 + Hailo and Jetson: from the profile's yolo11n
-  640 benchmark, scaled by GFLOPs (optimistic for tiny models: a fixed per-inference cost
-  of the accelerator is modelled as 1.5 ms [E]).
+  yolo11n at 320 (1.63 GFLOPs) ~991 / ~322 ms. The classic ESP32 has no ESP-DL builds,
+  only TensorFlow Lite Micro: its person detection (0.0153 GFLOPs) takes 380 ms there, so
+  ~24,800 ms per GFLOP [E: a rate from a small CNN; nobody has shown a YOLO11 graph
+  running under TFLM on it]. It used to be "7x the S3", which mixed two frameworks and
+  came out 4.8x too fast. Pi Zero 2 W: ncnn yolo11n 320 in 519 ms. Pi 5 + Hailo and
+  Jetson: the profile's yolo11n 640 benchmark is split into a fixed part per frame (the
+  framework, copying to and from the accelerator, pre/post-processing: Hailo 11 ms,
+  because yolov8n measured 16 ms on a Pi 5 against the 5 ms the chip itself takes; Jetson
+  2 ms [E]) and the rest, which scales with GFLOPs.
 - **Memory**: int8 weights + the largest activations (ESP-DL reports ~6 MB for yolo11n at
   640x640; scaled with input pixels and channel width), against the board's free RAM
   (PSRAM minus 1-2 MB for the camera driver, Wi-Fi and stacks). yolo11n needs 3.3 MB: it fits

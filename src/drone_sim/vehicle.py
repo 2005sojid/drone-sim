@@ -21,6 +21,7 @@ import numpy as np
 
 from drone_sim.config import DroneConfig, load_profile
 from drone_sim.fc.controller import (
+    CLIMB_RATE_MODES,
     PILOT_MODES,
     FlightController,
     FlightMode,
@@ -30,7 +31,7 @@ from drone_sim.fc.controller import (
 )
 from drone_sim.physics.wind import WindConfig
 from drone_sim.physics.world import BROWNOUT, DroneSim, DroneState
-from drone_sim.rc_link import OK, STAGE2, RcLink, RcLinkConfig
+from drone_sim.rc_link import OK, STAGE1, STAGE2, RcLink, RcLinkConfig
 from drone_sim.sensors.estimator import StateEstimator
 
 
@@ -220,12 +221,28 @@ class Vehicle:
             return
         before = self.rc.stage
         self._fc_sticks, stage = self.rc.update(self.sim.time, self.sticks)
-        if stage != before:
-            self.fc.say(stage if stage != OK else "RC signal back")
+        fc = self.fc
+        lost = stage in (STAGE1, STAGE2)
+        # With an altitude sensor the FC lands on a lost link (ArduPilot's FS_THR_ENABLE =
+        # Land, holding position with GPS or flow) instead of Betaflight's stages, which
+        # cut the throttle (stage 1) and then the motors (stage 2: DROP). Cutting it first
+        # dropped a micro in ANGLE from 1 m at 6.8 m/s before the landing could start.
+        lands = FlightMode.ALT_HOLD in fc.available_modes
+        if stage != before and not (lost and lands):
+            fc.say(stage if stage != OK else "RC signal back")
         # A companion computer in GUIDED does not need the pilot's radio (it has its own
-        # link-loss rule); in the pilot's modes stage 2 stops the motors (Betaflight DROP).
-        if stage == STAGE2 and self.fc.armed and self.fc.mode in PILOT_MODES:
-            self.fc.disarm("failsafe (no RC signal)")
+        # link-loss rule); in the pilot's modes:
+        if fc.armed and fc.mode in PILOT_MODES:
+            if lands and stage == STAGE1 and before != STAGE1 and not fc.landed:
+                fc.say("failsafe: no RC signal, landing")
+                fc.land(self._estimate, forced=True)
+            elif stage == STAGE2 and before != STAGE2 and (fc.landed or not lands):
+                fc.disarm("failsafe (no RC signal)")
+        if lost and fc.mode in CLIMB_RATE_MODES:
+            # Sticks centred, height held: the receiver's throttle-down frame in a height
+            # hold was a full-rate descent, and it cancelled an auto landing. (In ANGLE on
+            # the ground the throttle stays down.)
+            self._fc_sticks = Sticks(throttle=0.5)
 
     def run(self, seconds: float) -> DroneState:
         return self.step(max(1, round(seconds / self.dt)))

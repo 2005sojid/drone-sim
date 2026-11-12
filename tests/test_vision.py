@@ -185,7 +185,35 @@ def test_profile_computers_come_from_their_benchmarks():
     dev = dv.device_from_compute(cfg.compute, True)
     b = cfg.compute.benchmarks
     assert dev.aruco_vga_ms == pytest.approx(b["aruco_vga_ms"])
-    assert dev.ms_per_gflop("yolo11n") * dv.YOLO11N_640_GFLOPS == pytest.approx(b["yolo11n_640_ms"])
+    # The benchmark is the whole frame: the fixed part plus the part that scales.
+    per_frame = dev.dl_overhead_ms + dev.ms_per_gflop("yolo11n") * dv.YOLO11N_640_GFLOPS
+    assert per_frame == pytest.approx(b["yolo11n_640_ms"])
+    # Hailo on a Pi 5: ~11 ms a frame whatever the network (yolov8n measured 16 ms against
+    # the zoo's 5): a tiny network is not 30 * its share of the GFLOPs.
+    assert dev.dl_overhead_ms == pytest.approx(11.0)
+    assert dev.dl_overhead_ms + dev.ms_per_gflop("pico") * 0.3 > 11.0
+
+
+@pytest.mark.parametrize("fixed, yolo", [(30.0, 30.0), (40.0, 30.0), (5.0, None)])
+def test_a_fixed_part_must_be_part_of_the_benchmark(fixed, yolo):
+    from drone_sim.config import ConfigError, _check_compute
+
+    cfg = load_profile("quad5_pi5_hailo")
+    b = {k: x for k, x in cfg.compute.benchmarks.items() if k != "yolo11n_640_ms"}
+    b["dl_fixed_ms"] = fixed
+    if yolo is not None:
+        b["yolo11n_640_ms"] = yolo
+    with pytest.raises(ConfigError, match="dl_fixed_ms"):
+        _check_compute(dataclasses.replace(cfg.compute, benchmarks=b), "test")
+    ok = dict(b, dl_fixed_ms=11.0, yolo11n_640_ms=30.0)
+    _check_compute(dataclasses.replace(cfg.compute, benchmarks=ok), "test")
+
+
+def test_the_classic_esp32_runs_tflm_at_its_measured_rate():
+    """TFLM person detection (0.0153 GFLOPs) takes 380 ms on a classic ESP32: the rate is
+    that, not 7x the S3's ESP-DL (which mixed two frameworks: 4.8x too fast)."""
+    dev = dv.DEVICES["esp32"]
+    assert dev.ms_per_gflop("pico") * 0.0153 == pytest.approx(380.0, rel=0.01)
 
 
 def test_memory_fit():
@@ -466,13 +494,16 @@ def test_landing_on_the_helipad_with_a_separate_vision_board(mini):
     from drone_sim.vehicle import Vehicle
 
     cfg = dv.with_cv_on(mini, "esp32s3")
-    v = Vehicle(cfg, seed=16)
-    r = run_landing(v, seed=16, detector="classic-edges")
-    assert r.phase is Phase.LANDED, r.log
-    assert not v.state.crashed
-    assert r.error_m < 0.25
-    assert r.detections > 0
-    assert r.dropped_busy > r.frames / 2  # an S3 cannot keep up with the camera's fps
+    errors = []
+    for seed in (16, 1, 2):  # one landing is one draw: 0.03-0.26 m over 12 seeds
+        v = Vehicle(cfg, seed=seed)
+        r = run_landing(v, seed=seed, detector="classic-edges")
+        assert r.phase is Phase.LANDED, r.log
+        assert not v.state.crashed
+        assert r.detections > 0
+        assert r.dropped_busy > r.frames / 2  # an S3 cannot keep up with the camera's fps
+        errors.append(r.error_m)
+    assert max(errors) < 0.3 and sum(errors) / 3 < 0.2, errors
 
 
 def test_cut_off_pad_centre_from_its_uncut_side():

@@ -69,6 +69,10 @@ class DroneState:
     esc_temp_c: np.ndarray = field(default_factory=lambda: np.full(4, 25.0))
     motor_ok: np.ndarray = field(default_factory=lambda: np.ones(4, dtype=bool))
     extras: dict = field(default_factory=dict)
+    # What a downward rangefinder would see: distance from the body origin along the body's
+    # -z axis to the first surface (floor, table, dock), sampled at RANGE_HZ; nan if none
+    # within RANGE_MAX_M. Times the tilt cosine it is the height of that surface below.
+    range_down: float = float("nan")
 
     @property
     def speed(self) -> float:
@@ -93,6 +97,8 @@ def quat_to_euler(q: np.ndarray) -> np.ndarray:
 
 
 SURFACE_RAY_S = 0.02
+RANGE_HZ = 50.0  # VL53L1X: 20 ms timing budget at its fastest [DS]
+RANGE_MAX_M = 12.0
 FURNITURE_MIN_M = 0.03
 _DOWN = np.array([0.0, 0.0, -1.0])
 _RAY_GROUPS = np.array([1, 1, 0, 1, 1, 1], np.uint8)  # not group 2: a world's drawn meshes
@@ -198,6 +204,8 @@ class DroneSim:
         self._flipped_for = 0.0
         self._surface = np.zeros(self.n)  # top of what is under each rotor (furniture)
         self._surface_next = 0.0
+        self._range = float("nan")  # the downward rangefinder's last sample
+        self._range_next = 0.0
         self._prev_speed = 0.0
         self._in_contact = self._touching()
         # Random processes restart from the seed: a reset run repeats a fresh one exactly.
@@ -398,6 +406,17 @@ class DroneSim:
         self.crashed = True
         self.crash_reason = reason
 
+    def _range_down(self, pos: np.ndarray, rot: np.ndarray) -> float:
+        """The downward range, sampled at the sensor's own rate (held in between)."""
+        if self.time >= self._range_next:
+            self._range_next = self.time + 1.0 / RANGE_HZ
+            gid = np.zeros(1, np.int32)
+            axis = -np.ascontiguousarray(rot[:, 2])
+            dist = mujoco.mj_ray(self.model, self.data, pos, axis, _RAY_GROUPS, 1,
+                                 self.body_id, gid)  # fmt: skip
+            self._range = float(dist) if 0 <= dist <= RANGE_MAX_M else float("nan")
+        return self._range
+
     # ---- state -------------------------------------------------------------------------
     def state(self) -> DroneState:
         d = self.data
@@ -432,4 +451,5 @@ class DroneSim:
             motor_temp_c=self.thermal.motor_c.copy(),
             esc_temp_c=self.thermal.esc_c.copy(),
             motor_ok=self.thermal.working.copy(),
+            range_down=self._range_down(pos, R),
         )

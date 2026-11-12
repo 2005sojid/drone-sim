@@ -13,8 +13,11 @@ Sources (docs/vision.md has the links):
 * Neural networks on ESP32-S3 / P4: ESP-DL int8 benchmarks. espdet_pico (a shrunk YOLO11):
   126.2 / 51.4 ms at 0.17 GFLOPs incl. pre/post-processing -> 742 / 302 ms per GFLOP;
   yolo11n 320 (1.63 GFLOPs) 961.5 + ~30 / 312.5 + ~9.4 ms -> 608 / 197 ms per GFLOP.
-* Classic ESP32 has no ESP-DL builds; TFLM + ESP-NN person detection is 380 ms there vs
-  54 ms on the S3 -> 7x the S3 [estimate for a YOLO-class model].
+* Classic ESP32 has no ESP-DL builds: only TFLM (+ ESP-NN), whose person detection
+  (MobileNetV1-0.25 at 96x96, 15.3 M ops = 0.0153 GFLOPs, SiLabs MLTK) takes 380 ms there
+  (54 ms on the S3, i.e. TFLM is ~4.8x slower than ESP-DL on the same chip). So a network
+  costs ~24,800 ms per GFLOP on it [E: a per-op rate from a small CNN; nobody has shown a
+  YOLO11 graph running under TFLM on it].
 * Linux boards: ArUco at VGA and yolo11n at 640 from the drone profiles' benchmarks;
   Pi Zero 2W, ncnn (Rovai): YOLOv8n 320 (2.18 GFLOPs) 519 ms, YOLO11n 640 (6.55) 2748 ms,
   i.e. 238 vs 420 ms per GFLOP (big inputs spill its cache); 318 is between them, +-35 %.
@@ -56,6 +59,11 @@ ELLIPSE_FIT_MS_PER_POINT = 0.01  # [E] fitEllipse: a 5x5 least-squares per conto
 # measured ArUco times into "how much faster than an ESP32 on classical image code".
 ARUCO_VGA_ESP32_MS = 630.0
 YOLO11N_640_GFLOPS = 6.55  # COCO, 80 classes (ultralytics: 6.5-6.6)
+TFLM_ESP32_MS_PER_GFLOP = 380.0 / 0.0153  # person detection on a classic ESP32 (header)
+# A board's network time = a fixed part per frame (the framework, copying to and from an
+# accelerator, pre/post-processing) + a part per GFLOP. A profile gives its yolo11n 640 time
+# and, if known, the fixed part (benchmarks.dl_fixed_ms); without it this is assumed.
+DL_FIXED_MS_DEFAULT = 1.5  # [E]
 
 
 @dataclass(frozen=True)
@@ -112,7 +120,9 @@ DEVICES: dict[str, Device] = {
             ram_mb=3.0,  # 4 MB of PSRAM mapped, ~1 MB for the camera driver, Wi-Fi, stacks
             classical_factor=1.0,
             dl_framework="TFLM (no ESP-DL builds for the classic ESP32)",
-            dl_ms_per_gflop={"pico": 7 * 742.0, "yolo11n": 7 * 608.0},  # [E] 7x the S3
+            # TFLM's measured rate there (header); it was 7x ESP-DL's S3 rate, which mixed
+            # two frameworks and came out 4.8x too fast.
+            dl_ms_per_gflop={"pico": TFLM_ESP32_MS_PER_GFLOP, "yolo11n": TFLM_ESP32_MS_PER_GFLOP},
             dl_includes_resize=True,
             notes="no SIMD; ESP-DL's model zoo is S3/P4 only",
         ),
@@ -173,8 +183,12 @@ def device_from_compute(cfg: ComputeConfig, onboard: bool) -> Device:
             f"prices classical CV) - or set compute.device to one of {', '.join(DEVICES)}"
         )
     dl = {}
+    fixed = b.get("dl_fixed_ms", DL_FIXED_MS_DEFAULT)
     if "yolo11n_640_ms" in b:
-        k = b["yolo11n_640_ms"] / YOLO11N_640_GFLOPS
+        # The benchmark is the whole frame: only what is left after the fixed part scales
+        # with the network (it was all scaled, then 1.5 ms added on top: yolo11n came out
+        # 31.5 ms on a board measured at 30, and a tiny model at 3 ms where ~12 is real).
+        k = max(b["yolo11n_640_ms"] - fixed, 0.0) / YOLO11N_640_GFLOPS
         dl = {"pico": k, "yolo11n": k}
     return Device(
         "profile",
@@ -187,7 +201,7 @@ def device_from_compute(cfg: ComputeConfig, onboard: bool) -> Device:
         classical_factor=b["aruco_vga_ms"] / ARUCO_VGA_ESP32_MS,
         dl_framework="from the profile's yolo11n benchmark" if dl else None,
         dl_ms_per_gflop=dl,
-        dl_overhead_ms=1.5 if dl else 0.0,  # [E] copy in/out of the accelerator
+        dl_overhead_ms=fixed if dl else 0.0,
     )
 
 

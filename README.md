@@ -7,11 +7,24 @@
 A hardware-agnostic quadcopter simulator: motors, propellers, battery and onboard computer
 are parameters, not assumptions. The physics follows from the parts you pick.
 
-[Русская версия](README.ru.md) · [Drone constructor](docs/constructor.md) · [How it works](docs/how-it-works.md) · [Precision landing](docs/precision-landing.md) · [Vision: classical vs YOLO](docs/vision.md) · [Choosing hardware](docs/hardware.md) · [Hardware matrix](docs/hardware-matrix.md) · [Charging dock](docs/dock.md) · [Your own room](docs/real-world.md) · [Worlds for CV](docs/worlds.md) · [Buying the hardware](docs/hardware-sourcing.md) · [How real are the numbers](docs/validation.md) · [Performance & laptops](docs/performance.md) · [Other simulators, what is missing](docs/alternatives.md)
+[Русская версия](README.ru.md) · **[Project status](docs/status.md)** · [Drone constructor](docs/constructor.md) · [How it works](docs/how-it-works.md) · [Precision landing](docs/precision-landing.md) · [Vision: classical vs YOLO](docs/vision.md) · [Choosing hardware](docs/hardware.md) · [Hardware matrix](docs/hardware-matrix.md) · [Charging dock](docs/dock.md) · [Your own room](docs/real-world.md) · [Worlds for CV](docs/worlds.md) · [Buying the hardware](docs/hardware-sourcing.md) · [How real are the numbers](docs/validation.md) · [Performance & laptops](docs/performance.md) · [Other simulators, what is missing](docs/alternatives.md)
 
 ![demo flight](docs/media/demo.gif)
 
 </div>
+
+## Status
+
+**Goal:** a drone built at home from shop parts ($50–200, an ESP32 as the flight
+controller) that comes back to a board on the floor and lands on it to charge.
+**Today:** the whole chain works in the simulator. That covers physics from the parts
+list, a flight controller with ArduPilot-style failsafes, sensor errors, vision on the
+drone's own computer, the dock (charges in 49 of 50 simulated flights) and a constructor
+that checks a parts list and gives the pin map. **Nothing has flown on real hardware
+yet:** every result is a simulator number, anchored to published bench tests where they
+exist. The next step is the first real measurements. What is measured, what is
+estimated, what changed in the last audit and the known gaps:
+**[docs/status.md](docs/status.md)**.
 
 ## Why
 
@@ -40,12 +53,15 @@ a Pixhawk, an F405 board or an ESP32.
   hold the spot, as ArduPilot's Loiter or a DJI), `ALT_HOLD`, `ANGLE`, `ACRO` (Betaflight
   "Actual" rates and airmode) and `GUIDED` (velocity setpoints from a companion computer).
   Auto takeoff and landing, PX4-style landing detector with a ground-contact stage,
-  arming checks, crash detection. Gains are derived from the airframe, so any sensible
+  arming checks, crash detection, ArduPilot's battery failsafe (warn, then land) and
+  auto-disarm. Companion-computer setpoints are checked and clamped as PX4 does. Gains
+  are derived from the airframe (with a rate D term for slow motors), so any sensible
   profile flies without hand tuning; `--fc-model-error 0.15` puts its idea of the drone
   off by up to 15 %, and it learns its hover thrust in flight as ArduPilot does.
 - **The radio between your sticks and the drone:** delay (a FlySky FS-i6 by default),
-  lost packets, and Betaflight's failsafe when the signal goes (hold, then sticks centred
-  and throttle off, then the motors stop). `F` cuts the signal for 2 s to practise it;
+  lost packets, and a failsafe when the signal goes: with an altitude sensor it lands
+  where it is (ArduPilot's), without one Betaflight's (sticks centred and throttle off,
+  then the motors stop). `F` cuts the signal for 2 s to practise it;
   `--rc-receiver hold` shows the fly-away of a receiver with no failsafe set.
 - **Realism you can switch off.** Wind with height shear and gusts. The FC flies on a
   state *estimate* with GPS / optical-flow / barometer / rangefinder errors.
@@ -104,7 +120,7 @@ a Pixhawk, an F405 board or an ESP32.
   [Details and accuracy](docs/constructor.md).
 - **Any rotor layout:** quad, hexa, octo (X or +) or your own motor positions; the mixer
   is checked for controllability.
-- Runs natively on **Windows**, Linux and macOS. 600+ tests.
+- Runs natively on **Windows**, Linux and macOS. 650+ tests.
 
 <table>
 <tr>
@@ -318,7 +334,7 @@ Details, equations and design choices: [docs/how-it-works.md](docs/how-it-works.
 ```powershell
 pip install -e ".[dev]"
 git config core.hooksPath .githooks   # once: run the checks before every push
-python scripts/check.py                # lint, format, 600+ tests, a smoke landing (~5 min)
+python scripts/check.py                # lint, format, 650+ tests, a smoke landing (~5 min)
 python scripts/check.py --quick        # lint and format only
 ```
 

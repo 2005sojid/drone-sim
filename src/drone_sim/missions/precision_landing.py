@@ -36,6 +36,10 @@ from drone_sim.companion.runtime import CommandChannel, VisionPipeline, VisionRe
 from drone_sim.fc.controller import CRASHED, TIP_OVER, FlightMode, Sticks
 from drone_sim.vehicle import Vehicle
 
+# A disarm with the drone higher than this is not a landing, whatever the reason (a
+# brownout in ALIGN at 7.5 m was scored LANDED, 2.2 m from the pad).
+IN_THE_AIR_M = 0.3
+
 
 class Phase(StrEnum):
     TAKEOFF = "TAKEOFF"
@@ -330,6 +334,8 @@ class PrecisionLanding:
             reason = v.fc.disarm_reason or "disarmed"
             if reason in (TIP_OVER, CRASHED):
                 self._set(Phase.CRASHED, reason)
+            elif v.state.altitude > IN_THE_AIR_M:  # scoring: the motors stopped up there
+                self._set(Phase.CRASHED, f"disarmed in the air ({reason})")
             elif self.phase is Phase.ABORT:
                 self._set(Phase.OFF_PAD, reason)
             else:
