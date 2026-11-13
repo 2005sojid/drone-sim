@@ -60,7 +60,7 @@ def test_stick_directions(profile_name):
 
     h0 = v.state.heading_deg
     v.set_sticks(Sticks(yaw=0.5, throttle=0.5))
-    v.run(0.5)
+    v.run(1.0)  # the heavy hexa (90 deg/s at full stick, 15" props) takes ~0.5 s to turn in
     turned = (v.state.heading_deg - h0 + 540) % 360 - 180
     assert turned > 10
 

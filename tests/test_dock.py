@@ -406,3 +406,36 @@ def test_mujoco_contacts_alone_put_a_foot_on_the_copper():
     make the verdict: a drone standing on the strips charges."""
     res, _, _ = _stand(DOCKS["strips_aligned"], 0.0, 0.0, 30.0, travel=-1.0)
     assert res.charging, res
+
+
+@needs_gl
+def test_landed_but_not_charging_it_takes_off_and_lands_again():
+    """The plates dock, seed 3006: the first landing leaves no charge current (the CHRG pin
+    stays high); before, the flight ended there. Now it lifts off and lands again."""
+    from drone_sim.missions.docking import fly_docking
+
+    once = fly_docking("esp32_mini", "plates", room=Room(seed=3006), seed=3006, charge_retries=0)
+    assert once.landing.landed and not once.charging and once.attempts == 1
+    r = fly_docking("esp32_mini", "plates", room=Room(seed=3006), seed=3006)
+    assert not r.first_charging and r.attempts == 2
+    assert r.charging, r.landing.log
+
+
+def test_no_retry_after_giving_up_off_the_dock(monkeypatch):
+    """The retry takes off with "the dock right under it": only true after a landing on
+    the dock, not after the mission gave up and landed in place (OFF PAD)."""
+    import dataclasses
+
+    from drone_sim.missions import docking
+    from drone_sim.missions.precision_landing import Phase
+
+    real = docking.run_landing
+    calls = []
+
+    def off_pad(*a, **k):
+        calls.append(1)
+        return dataclasses.replace(real(*a, **k), phase=Phase.OFF_PAD)
+
+    monkeypatch.setattr(docking, "run_landing", off_pad)
+    r = docking.fly_docking("esp32_mini", "plates", room=Room(seed=3006), seed=3006)
+    assert not r.charging and r.attempts == 1 and len(calls) == 1

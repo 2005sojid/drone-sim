@@ -1,0 +1,11 @@
+# T-Motor MN4014 KV330 with T-Motor 15x5 CF propeller, manufacturer test at 22.2 V (6S).
+# Source: T-Motor store, https://store.tmotor.com/product/mn4014-kv330-motor-navigator-type.html (test table, read 2026-11-13)
+# Datasheet: Rm 85 mOhm, idle current 1.1 A at 10 V, max continuous 25 A (180 s), 150 g without cable / 171 g with.
+# The same propeller ships on Holybro's X650. Test conditions: voltage nominal, ESC unspecified (T-Motor).
+# Read through a web page transcription: the rows are as transcribed, not byte-exact.
+motor,prop,throttle_pct,thrust_g,current_a,voltage_v,rpm,bad
+KV330,T-Motor 15x5 CF,50,830,3.6,22.2,3900,0
+KV330,T-Motor 15x5 CF,65,1150,5.9,22.2,4600,0
+KV330,T-Motor 15x5 CF,75,1430,7.8,22.2,5100,0
+KV330,T-Motor 15x5 CF,85,1690,10.1,22.2,5600,0
+KV330,T-Motor 15x5 CF,100,1920,11.9,22.2,6000,0

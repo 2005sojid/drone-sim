@@ -182,6 +182,7 @@ def _drone_xml(
     sun_dir: tuple[float, float, float] = (0.15, 0.1, -1.0),
     sun_diffuse: float = 0.55,
     yaw_deg: float = 0.0,
+    com: tuple[float, float, float] = (0.0, 0.0, 0.0),
 ) -> str:
     hx, hy, hz = af.body_half
     arm_r = max(0.0035, af.arm_length * 0.035)
@@ -236,12 +237,23 @@ def _drone_xml(
         f'<camera name="{FPV_CAMERA}" pos="{_f(cam_pos)}" '
         f'xyaxes="{_camera_axes(cam.tilt_deg)}" fovy="{cam.vertical_fov_deg:.4g}"/>'
     )
+    arm = None
+    if cfg.arm is not None:
+        from drone_sim.physics.arm import arm_xml, geometry, moving_mass_kg
+
+        arm = geometry(cfg.arm, af.body_half)
+    claw_camera = ""
     if cfg.down_camera is not None:
         dc = cfg.down_camera
-        parts.append(
-            f'<camera name="{DOWN_CAMERA}" pos="0 0 {-hz - 0.002:.5g}" '
-            f'xyaxes="{_camera_axes(dc.tilt_deg)}" fovy="{dc.vertical_fov_deg:.4g}"/>'
-        )
+        cam = (f'name="{DOWN_CAMERA}" xyaxes="{_camera_axes(dc.tilt_deg)}" '
+               f'fovy="{dc.vertical_fov_deg:.4g}"')  # fmt: skip
+        if arm is None:
+            parts.append(f'<camera {cam} pos="0 0 {-hz - 0.002:.5g}"/>')
+        else:
+            # On the claw, looking down between the fingers (eye in hand): from the body
+            # the claw's own palm hides what it reaches for (flown: blind for the last
+            # 0.3 m, and on GPS the drone wandered off the box in that time).
+            claw_camera = cam
     parts.append('<site name="imu" pos="0 0 0" size="0.002"/>')
     # Light that follows the drone and casts its shadow straight down: the best height cue.
     parts.append(
@@ -253,10 +265,16 @@ def _drone_xml(
 
     inertia = _f(af.inertia)
     body = "\n      ".join(parts)
+    mass = af.mass
+    if arm is not None:
+        # The arm's own bodies carry its moving part (their swing moves the centre of mass);
+        # the frame's inertia keeps it, a slight overestimate on the safe side.
+        mass -= moving_mass_kg(cfg.arm)
+        body += arm_xml(cfg.arm, arm, claw_camera)
     return f"""
     <body name="{DRONE_BODY}" pos="{_f(spawn)}" euler="0 0 {yaw_deg:.6g}">
       <freejoint name="root"/>
-      <inertial pos="0 0 0" mass="{af.mass:.6g}" diaginertia="{inertia}"/>
+      <inertial pos="{_f(com)}" mass="{mass:.6g}" diaginertia="{inertia}"/>
       {body}
     </body>"""
 
@@ -369,11 +387,13 @@ def build_mjcf(
     headlight: float = 0.35,
     sky: tuple[str, str] | None = None,
     fill: float = 0.25,
+    drone_com: tuple[float, float, float] = (0.0, 0.0, 0.0),
 ) -> str:
     """The scene. ``scenery``, the ground and the light can be replaced (the CV dataset
     generator does, to vary what a detector sees; a room with a dock does too); by default
     it is the training field. ``assets_xml``: extra textures and materials the scenery
-    uses. ``spawn_z``: height of the surface the drone starts on (the field's pad: 11 mm)."""
+    uses. ``spawn_z``: height of the surface the drone starts on (the field's pad: 11 mm).
+    ``drone_com``: the frame's centre of mass in its body frame (moved to balance an arm)."""
     af = Airframe.from_config(cfg)
     sky = sky or ("0.45 0.62 0.86", "0.88 0.93 0.98")
     scenery = _scenery_xml() if scenery is None else scenery
@@ -381,6 +401,11 @@ def build_mjcf(
     extent = max(1.0, af.arm_length * 8)
     # A built-in texture needs a size; an image (file="...") has its own.
     size_attr = "" if "file=" in ground_texture else ' width="512" height="512"'
+    sections = ""
+    if cfg.arm is not None:
+        from drone_sim.physics.arm import CARGO_BODY, arm_sections_xml
+
+        sections = arm_sections_xml(cfg.arm, DRONE_BODY, f'name="{CARGO_BODY}"' in scenery)
     return f"""<mujoco model="drone-sim:{cfg.name}">
   <compiler angle="degree"/>
   <option timestep="{timestep}" integrator="implicitfast" gravity="0 0 -9.81"/>
@@ -409,9 +434,9 @@ def build_mjcf(
     <geom name="ground" type="plane" size="150 150 0.1" material="ground"
           friction="1.0 0.01 0.001"/>
     {scenery}
-    {_drone_xml(cfg, af, spawn, sun_dir, sun_diffuse, spawn_yaw_deg)}
+    {_drone_xml(cfg, af, spawn, sun_dir, sun_diffuse, spawn_yaw_deg, drone_com)}
   </worldbody>
-</mujoco>
+{sections}</mujoco>
 """
 
 

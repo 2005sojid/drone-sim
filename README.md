@@ -19,8 +19,12 @@ are parameters, not assumptions. The physics follows from the parts you pick.
 controller) that comes back to a board on the floor and lands on it to charge.
 **Today:** the whole chain works in the simulator. That covers physics from the parts
 list, a flight controller with ArduPilot-style failsafes, sensor errors, vision on the
-drone's own computer, the dock (charges in 49 of 50 simulated flights) and a constructor
-that checks a parts list and gives the pin map. **Nothing has flown on real hardware
+drone's own computer, the dock (charges in 50 of 50 simulated flights, a second landing
+when the first does not charge) and a constructor that checks a parts list and gives the
+pin map. Beyond the home build: drone classes for autonomous work with the least
+computer each needs ([docs/drone-classes.md](docs/drone-classes.md)), a heavy-lift hexa
+that flies on after a motor stops, and a quad with a servo arm that picks up a box
+([docs/manipulator.md](docs/manipulator.md)). **Nothing has flown on real hardware
 yet:** every result is a simulator number, anchored to published bench tests where they
 exist. The next step is the first real measurements. What is measured, what is
 estimated, what changed in the last audit and the known gaps:
@@ -166,6 +170,9 @@ drone-sim joystick                    # show live axes, to map a transmitter
 drone-sim fly --wind 5 --gust 1.5             # gusty day
 drone-sim land                                # autonomous precision landing, in a window
 drone-sim land esp32_mini --runs 20 --wind 4  # statistics, headless
+drone-sim classes                             # drone classes: the least computer for each job
+drone-sim ai --tasks detect llm               # published AI timings on drone computers
+drone-sim pick --runs 10                      # the arm drone picks up a box
 drone-sim fly --quality low --size 1280x720   # weak laptop GPU
 drone-sim fly --headless --script demo --record demo.gif
 ```
@@ -221,6 +228,8 @@ With a real radio in the chain (the FS-i6 dongle) use `--no-rc-link`.
 | `esp32_mini` | 1S brushed micro, ESP32-S3 FC + optical flow, CV on the PC over Wi-Fi | 34 g | 2.1 | 63 % | ~5.7 min |
 | `quad5_pi5_hailo` | 5" 4S, Raspberry Pi 5 + Hailo-8L for onboard YOLO, GPS | 685 g | 7.2 | 31 % | ~8.4 min |
 | `quad450_jetson` | 450 mm 4S, Jetson Orin Nano Super, GPS + lidar, room for a gimbal | 1596 g | 2.6 | 63 % | ~17.6 min |
+| `quad450_arm` | the 450 with a 2-joint servo arm and a claw, GPS + optical flow | 1896 g | 2.2 | 69 % | ~14.1 min |
+| `hexa_heavy_6s` | 900 mm 6S hexa for 1–3 kg, flies on four motors if one stops, Jetson Orin NX | 4177 g | 3.2 | 58 % | ~25.8 min (empty) |
 
 <sub>Hover until 20 % charge is left (or a cell sags below 3.3 V), at 25 °C. Motors and props
 are calibrated on bench data, hover power within ~5 % of it; your pack's real capacity
@@ -301,6 +310,8 @@ Details, equations and design choices: [docs/how-it-works.md](docs/how-it-works.
 - [x] **Vision compared**: helipad by classical CV and by YOLO (trained here), timed on ESP32 / S3 / P4 / Pi / Jetson
 - [x] **Worlds for CV**: a house, an apartment, rooms and yards under several lights, auto exposure
 - [x] **Pilot's control as on a real drone**: ACRO with Betaflight rates and airmode, the radio's delay, losses and failsafe, an FC model that is off and learns its hover thrust
+- [x] **Drone classes for autonomous work**: micro to heavy-lift, the least onboard computer for each job from published AI timings; a heavy hexa with PX4-style motor-failure handling
+- [x] **A drone with an arm**: servos and claw simulated from datasheets, picks up a box with an eye-in-hand camera and visual servoing (calm or light air; putting down: next)
 - [ ] **3. Object tracking**: YOLO + tracker, keep the target in frame and follow it
   (the YOLO11n benchmarks are already in the profiles)
 - [ ] **4. Real firmware in the loop**: ArduPilot SITL via its JSON physics interface, PX4
@@ -326,6 +337,10 @@ Details, equations and design choices: [docs/how-it-works.md](docs/how-it-works.
 - Lighting: MuJoCo's renderer, shadows but no reflections or bounced light, no sun
   glare in the lens. Wind does not interact with obstacles. The ceiling effect (more thrust
   just under a ceiling) is not modelled; the ground effect is, over the floor and furniture.
+- The arm drone picks up a box in calm or light air: 49 of 50 calm, 34 of 50 in 1 m/s,
+  almost never from 2 m/s (gusts push the claw out of the 3 cm it forgives faster than
+  the flight controller brings it back, on any computer). It does not put the box down
+  yet. [Details](docs/manipulator.md).
 - The ESP32-S3 dongle firmware for the FS-i6 is written and its iBUS decoding tested, but
   it has not run on a board yet.
 

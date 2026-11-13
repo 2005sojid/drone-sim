@@ -1,0 +1,112 @@
+# Heavy-lift hexacopter: 1-3 kg of payload, 6S, flies on four motors if one stops.
+# Typical parts: ~900 mm carbon hexa frame (15" props need ~470 mm arms on a hexa), six
+# T-Motor MN4014 KV330 with T-Motor 15x5 CF props (the prop Holybro ships on the X650),
+# 40 A 6S ESCs with current telemetry (DShot / DroneCAN), 6S 10000 mAh LiPo, a
+# Pixhawk-class FC running PX4 with motor-failure detection, a Jetson Orin NX.
+#
+# Motor + prop are calibrated on T-Motor's own MN4014 KV330 + 15x5 test table at 22.2 V
+# (tests/data/bench): thrust and current within 3.3 %. The table's rpm does not fit with
+# them (the model spins ~15 % faster: the same disagreement as T-Motor's MN2212 table for
+# the 450), so rpm-dependent effects (climb, descent) are less sure. Vendor numbers,
+# nobody independent measured them. The frame mass is the constructor's scaling for carbon (100 g at 250 mm x
+# (900 / 250)^1.6 = 780 g), the same as a Tarot 680 Pro's 780 g, which is smaller: [E].
+#
+# Payload: add it as a component ({name: payload, mass_g: 2000}) or with `drone-sim classes`.
+
+name: hexa_heavy_6s
+description: 900 mm 6S heavy-lift hexa, 1-3 kg payload, motor-out tolerant, Jetson Orin NX
+
+frame:
+  layout: hex_x
+  motor_spacing_mm: 960        # motor to opposite motor: 480 mm arms
+  body_size_mm: [220, 220, 110]
+  leg_height_mm: 250           # tall gear: a payload hangs below the body
+  mass_g: 780
+
+motor:
+  type: brushless              # T-Motor MN4014 KV330
+  kv: 330
+  resistance_mohm: 100         # datasheet 85 mOhm + ~15 mOhm ESC and leads
+  no_load_current_a: 1.1       # at 10 V (datasheet)
+  max_current_a: 25            # 180 s rating
+  time_constant_ms: 90         # a 15" prop spins up slowly [E]
+  mass_g: 171                  # with cable
+  diameter_mm: 45
+
+esc:
+  name: 40A 6S ESC with telemetry (on the arms)
+  current_a: 40
+  burst_a: 60
+  loss_k: 0.0                  # the fit wants none (the table's current is low already)
+
+propeller:
+  diameter_in: 15              # T-Motor 15x5 CF
+  pitch_in: 5
+  blades: 2
+  mass_g: 22                   # [E] carbon 15" pair members weigh ~20-25 g
+  ct: 0.058                    # fitted to thrust + current within 3.3 % (see header);
+  cp: 0.016                    # the model's rpm is then ~15 % above the table's
+
+battery:
+  cells: 6
+  capacity_mah: 10000
+  internal_resistance_mohm: 18 # [E] not published for any 6S pack
+  c_rating: 25                 # Tattu Plus 6S 10000 25C
+  mass_g: 1517
+
+camera:
+  name: IMX477 forward camera
+  mass_g: 20
+  tilt_deg: -15
+  fov_deg: 90
+  resolution: [1280, 720]
+  power_w: 1.0
+
+down_camera:
+  name: IMX219 down camera
+  mass_g: 6
+  tilt_deg: -90
+  fov_deg: 77
+  resolution: [640, 480]
+  power_w: 0.8
+  fps: 30
+  exposure_ms: 8
+  noise_std: 2.0
+  distortion_k1: -0.04
+  pipeline_latency_ms: 40
+
+compute:
+  name: Jetson Orin NX 16GB (carrier + fan)
+  mass_g: 220
+  power_w: 25.0
+  idle_power_w: 8.0
+  benchmarks:
+    aruco_vga_ms: 10.0         # OpenCV on one Cortex-A78AE core
+    yolo11n_640_ms: 6.85       # TensorRT FP16 4.85 ms (Ultralytics) + 2 ms around it
+    dl_fixed_ms: 2.0
+
+components:
+  - { name: Pixhawk-class FC (PX4), mass_g: 40, power_w: 1.5 }
+  - { name: ESC 40A x6, mass_g: 111 }
+  - { name: GPS + compass on a mast, mass_g: 60, power_w: 0.5 }
+  - { name: power module + BEC, mass_g: 40 }
+  - { name: RC receiver, mass_g: 5, power_w: 0.3 }
+  - { name: telemetry radio, mass_g: 20, power_w: 1.0 }
+  - { name: rangefinder (lidar), mass_g: 10, power_w: 0.5 }
+  - { name: release hook, mass_g: 40, power_w: 0.5 }
+  - { name: wiring + mounts, mass_g: 150 }
+
+sensors:
+  velocity_source: gps
+  gps_pos_noise_m: 0.5
+  gps_vel_noise_mps: 0.05
+  baro_noise_m: 0.1
+  rangefinder_max_m: 12
+
+fc:
+  max_angle_deg: 25
+  max_yaw_rate_dps: 90
+  max_climb_mps: 2.5
+  max_descent_mps: 1.5
+  takeoff_altitude_m: 2.5
+  motor_failure_detect_s: 1.0  # PX4 FD_ACT_EN with ESC current telemetry: ~1 s in practice

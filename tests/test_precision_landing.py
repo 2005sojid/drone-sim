@@ -182,3 +182,63 @@ def test_a_crash_check_disarm_is_a_crash_not_a_landing():
 
     r = run_landing(v, seed=1, on_step=wedged, max_time=60.0)
     assert r.phase is Phase.CRASHED, r.log
+
+
+# ---- the minimum vision, a bounded search, a time limit on getting there --------------------
+
+
+def _mission(profile="esp32_mini", detector="aruco", **params):
+    from drone_sim.companion.runtime import CommandChannel
+    from drone_sim.missions.precision_landing import LandingParams, PrecisionLanding
+
+    v = Vehicle(profile, sensors="ideal")
+    pipe = VisionPipeline(v, detector=detector)
+    chan = CommandChannel(v, pipe.onboard)
+    return v, pipe, PrecisionLanding(v, pipe, chan, LandingParams(**params))
+
+
+def test_a_detector_too_slow_for_the_board_is_refused_before_flying():
+    """YOLO on a classic ESP32 gives a result every ~7 s: the landing counts the target lost
+    after 1 s, so it searched until a tree or the battery ended it (0 of 900 landed)."""
+    from drone_sim.config import ConfigError
+    from drone_sim.missions.matrix import Cell, cell_config
+
+    slow = cell_config(
+        Cell("esp32_mini", cv_on="esp32", detector="yolo-pico", camera="ov2640_wide")
+    )
+    with pytest.raises(ConfigError, match="one result every 7"):
+        _mission(slow, "yolo-pico")
+    ok = cell_config(
+        Cell("esp32_mini", cv_on="esp32s3", detector="yolo-pico", camera="ov2640_wide")
+    )
+    _, pipe, _ = _mission(ok, "yolo-pico")  # 0.2 s a frame: flies
+    pipe.close()
+
+
+def test_the_search_stays_near_the_hint():
+    """At 8 m the spiral's spacing is metres: 12 legs took it ~40 m out, into the trees."""
+    _, pipe, m = _mission("quad5_pi5_hailo", hint_error_m=1.5, search_alt=8.0)
+    try:
+        pts = m._spiral()
+        far = max(float(np.max(np.abs(q - m.hint))) for q in pts)
+        assert pts and far <= max(m.search_radius, m.search_spacing) + 1e-9
+        assert far < 10.0  # the trees in the field start 22 m out
+    finally:
+        pipe.close()
+
+
+def test_no_progress_to_the_pad_lands_in_place():
+    """A headwind it cannot beat (here: a cruise speed of 2 cm/s) no longer hangs in GOTO
+    until the battery failsafe."""
+    tx, ty = LANDING_TARGET_XY
+    v, pipe, m = _mission(
+        "quad5_pi5_hailo", hint_xy=(tx + 15.0, ty), hint_error_m=0.0, cruise_speed=0.02
+    )
+    try:
+        while v.state.time < 60.0 and not m.done and m.phase is not Phase.ABORT:
+            m.update()
+            v.step()
+        assert m.phase is Phase.ABORT
+        assert any("no closer to the pad" in t for _, t in m.log)
+    finally:
+        pipe.close()

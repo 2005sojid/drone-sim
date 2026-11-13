@@ -1,0 +1,123 @@
+# 450 mm quad with a robot arm: picks up a box of up to ~0.5 kg and carries it.
+# The 450 / X500 class is what aerial-grasping research flies (ETH's RAPTOR: an X500 with
+# a claw, 400 g of payload). The quad450_jetson's motors, props, battery and computer
+# (same calibration, see that profile), with tall landing gear and a two-joint arm under
+# the right side: DS3218 servos at the shoulder and elbow (19 kg cm), an MG996R claw.
+# The down camera is on the claw, looking down between the fingers (eye in hand): from the
+# frame the claw's palm would hide the box it reaches for. Stowed, the claw hangs behind
+# the body centre, its camera still looking down (for landing), above the feet.
+#
+# Arm masses are the servos' datasheets plus [E] for the links and the claw. An optical
+# flow sensor (5 g) joins the GPS: the claw takes a box 3 cm off centre, and GPS alone
+# cannot hold the drone that still.
+
+name: quad450_arm
+description: 450 mm 4S quad with a 2-joint arm and a claw, Jetson Orin Nano Super
+
+frame:
+  layout: quad_x
+  motor_spacing_mm: 450
+  body_size_mm: [160, 160, 70]
+  leg_height_mm: 270           # the stowed claw hangs under the frame, above the feet
+  mass_g: 320                  # [E] the 450's 300 g with longer legs
+
+motor:
+  type: brushless              # T-Motor MN2212 V2.0 KV780
+  kv: 780
+  resistance_mohm: 188         # datasheet 173 mOhm winding + ~15 mOhm ESC and leads
+  no_load_current_a: 0.4
+  max_current_a: 13            # datasheet
+  time_constant_ms: 40         # bigger props spin up slower
+  mass_g: 55
+  diameter_mm: 28
+
+esc:
+  name: 30A BLHeli_S (separate, on the arms)
+  current_a: 30
+  burst_a: 40
+  loss_k: 0.00226              # fitted to T-Motor's test table
+
+propeller:
+  diameter_in: 9.5              # T-Motor T9545
+  pitch_in: 4.5
+  blades: 2
+  mass_g: 10
+  ct: 0.0797                   # fitted to thrust + power (see header: not to rpm), 25 C air
+  cp: 0.0278
+
+battery:
+  cells: 4
+  capacity_mah: 5000
+  internal_resistance_mohm: 20
+  c_rating: 50
+  mass_g: 520
+
+camera:
+  name: IMX219 CSI camera
+  mass_g: 15
+  tilt_deg: -20                # looking slightly down, good for tracking ground targets
+  fov_deg: 90
+  resolution: [640, 480]
+  power_w: 1.0
+
+down_camera:
+  name: Arducam IMX219 (down)
+  mass_g: 6
+  tilt_deg: -90
+  fov_deg: 77
+  resolution: [640, 480]
+  power_w: 0.8
+  fps: 30
+  exposure_ms: 8
+  noise_std: 2.0
+  distortion_k1: -0.04
+  pipeline_latency_ms: 40
+
+compute:
+  name: Jetson Orin Nano Super (carrier + fan)
+  mass_g: 200
+  power_w: 15.0
+  idle_power_w: 7.0
+  benchmarks:
+    aruco_vga_ms: 10.0         # OpenCV on one Cortex-A78AE core (1.7 GHz)
+    yolo11n_640_ms: 8.0        # TensorRT FP16 on the GPU
+    dl_fixed_ms: 2.0           # [E] copies, letterbox, NMS per frame
+
+components:
+  - { name: Pixhawk-class FC, mass_g: 40, power_w: 1.5 }
+  - { name: ESC 30A x4, mass_g: 100 }
+  - { name: GPS + compass, mass_g: 35, power_w: 0.5 }
+  - { name: power module + BEC, mass_g: 30 }
+  - { name: RC receiver, mass_g: 5, power_w: 0.3 }
+  - { name: telemetry radio, mass_g: 20, power_w: 1.0 }
+  - { name: TF-Luna lidar rangefinder, mass_g: 5, power_w: 0.4 }
+  - { name: optical flow sensor (PMW3901 class), mass_g: 5, power_w: 0.2 }
+  - { name: wiring + mounts, mass_g: 60 }
+
+sensors:
+  # GPS for position, GPS and optical flow fused for velocity (PX4 EKF2). The pick-up
+  # corrects the FC's velocity error with its camera, after which GPS alone picks as well
+  # (49 of 50 calm, both); without that correction GPS alone picked 10 of 50 and with
+  # flow 42 (docs/manipulator.md). Flow still holds it low down without the camera.
+  velocity_source: gps+flow
+  gps_pos_noise_m: 0.5
+  gps_vel_noise_mps: 0.05
+  baro_noise_m: 0.1            # baro inside a Pixhawk, foam-covered
+  rangefinder_max_m: 8
+
+fc:
+  max_angle_deg: 30
+  max_yaw_rate_dps: 120
+  max_climb_mps: 2.5
+  max_descent_mps: 1.5
+  takeoff_altitude_m: 2.0
+
+arm:
+  servo: ds3218                # shoulder and elbow: 19 kg cm, 0.16 s/60 deg at 5 V
+  claw_servo: mg996r           # 9.4 kg cm at 4.8 V: ~17 N at 55 mm fingers
+  upper_mm: 150
+  fore_mm: 150
+  link_g: 20                   # [E] 16 mm carbon tube + brackets
+  claw_g: 60                   # [E] an aluminium claw with rubber pads, without its servo
+  finger_mm: 55
+  opening_mm: 130

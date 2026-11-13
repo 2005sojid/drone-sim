@@ -42,12 +42,14 @@ class Target:
     xy: tuple[float, float]  # where it really is (the mission only gets a GPS hint of it)
     size_m: float  # marker edge / pad diameter (the largest marker: it sets the search height)
     min_px: float  # smallest image size (px) at which the detector still finds it
-    # A set of ArUco markers (id, edge m, x, y in the target frame) instead of the one at
-    # the centre; the target is the origin of those offsets (a dock's landing point).
-    markers: tuple[tuple[int, float, float, float], ...] = ()
+    # A set of ArUco markers (id, edge m, x, y in the target frame; optionally z, the
+    # marker's height above the target) instead of the one at the centre; the target is
+    # the origin of those offsets (a dock's landing point, the top of a box to pick up).
+    markers: tuple[tuple[float, ...], ...] = ()
     yaw_deg: float = 0.0  # where the target frame points (the truth, for reports)
     land_yaw_deg: float | None = None  # heading to land at, relative to it; None: any
     final_size_m: float | None = None  # the marker in view last, at the landing point
+    prefer: tuple[int, ...] = ()  # marker ids to use whenever seen (else: the largest)
 
     @property
     def is_aruco(self) -> bool:
@@ -97,9 +99,11 @@ class Seeker:
                 raise ConfigError("the ArUco detector only finds ArUco markers")
             if target.markers:
                 self.aruco = ArucoDetector(
-                    {i: size for i, size, _, _ in target.markers},
+                    {int(m[0]): m[1] for m in target.markers},
                     ARUCO_DICT,
-                    {i: (x, y) for i, _, x, y in target.markers},
+                    {int(m[0]): tuple(m[2:]) for m in target.markers},
+                    target.prefer,
+                    target.min_px,
                 )
             else:
                 self.aruco = ArucoDetector({LANDING_MARKER_ID: LANDING_MARKER_SIZE_M}, ARUCO_DICT)
@@ -176,6 +180,20 @@ class Seeker:
         cam_w = frame.attitude @ frame.cam_pos_body
         cam_h = frame.altitude + self.body_above_gear_m + cam_w[2] - HELIPAD_TOP_M
         return frame.K[0, 0] * self.target.size_m / 2 / cam_h if cam_h > 0.05 else None
+
+    def nominal_cost_ms(self, dev: Device, resolution: tuple[int, int]) -> float:
+        """Time of one frame of ``resolution`` (w, h) on ``dev``, before flying: exact for
+        ArUco and a network (fixed work per frame); for a classical detector the time of
+        an empty frame, a lower bound (its contour work grows with what is in view)."""
+        w, h = resolution
+        if self.aruco is not None:
+            return dev.aruco_vga_ms * w * h / (640 * 480)
+        blank = np.full((h, w, 3), 128, np.uint8)
+        if self._yolo:
+            self.pad.best(blank, radius_hint=None)
+        else:
+            self.pad.best(blank)
+        return self.pad.cost_ms(dev)
 
     def cost_ms(self, dev: Device) -> float:
         """Time of the last frame's work on ``dev``."""

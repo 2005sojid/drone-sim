@@ -306,6 +306,14 @@ class FlightController:
 
     def reset(self) -> None:
         self.rebooting_until = 0.0
+        # Per-motor current from the ESCs' telemetry (set by the vehicle every step), and
+        # how long each motor has drawn next to nothing while commanded well above idle.
+        # A reset (or a brownout's reboot) forgets a detected failure: a motor still dead
+        # is found again once it is commanded.
+        self.esc_current: np.ndarray | None = None
+        self._motor_out_t = np.zeros(self.airframe.motor_count)
+        self.motors_lost: list[int] = []
+        self.mixer.restore()
         self.spool_start: float | None = None
         self.idle_since: float | None = None
         self.armed = False
@@ -632,7 +640,39 @@ class FlightController:
             "vz_setpoint": None if self.mode in DIRECT_THROTTLE_MODES else self.vz_setpoint,
             "tilt_sp": None if rates is not None else (roll_sp, pitch_sp),
         }
+        self._watch_motors(throttle, dt)
         return throttle
+
+    def _watch_motors(self, throttle: np.ndarray, dt: float) -> None:
+        """PX4's motor failure detector on the ESCs' current telemetry: a motor drawing
+        under a fifth of what the others draw while commanded well above idle has stopped
+        (a burned winding, a dead ESC, a lost prop draws little too). Latched."""
+        detect = self.cfg.fc.motor_failure_detect_s
+        cur = self.esc_current
+        if detect <= 0 or cur is None or self.landed:
+            return
+        ok = ~self.mixer.failed
+        if ok.sum() < 3:
+            return
+        ref = float(np.median(cur[ok]))
+        low = ok & (throttle > self.limits.idle_throttle + 0.1) & (cur < 0.2 * ref)
+        self._motor_out_t = np.where(low, self._motor_out_t + dt, 0.0)
+        for i in np.flatnonzero(self._motor_out_t > detect):
+            i = int(i)
+            self._motor_out_t[:] = 0.0
+            if i in self.motors_lost:
+                continue
+            self.motors_lost.append(i)
+            out = self.mixer.remove(i)
+            if not out:
+                self.say(f"motor {i + 1} failed: the rest cannot hold it")
+            elif len(out) > 1:
+                left = int(ok.sum()) - 2
+                self.say(f"motor {i + 1} failed: flying on {left}, motor {out[1] + 1} "
+                         "opposite it stopped too (no yaw control): land")  # fmt: skip
+            else:
+                self.say(f"motor {i + 1} failed: flying on {int(ok.sum()) - 1}: land")
+            break
 
     def _battery_failsafe(self, state, dt) -> None:
         """Low: say so (once). Critical: land where it is (in any mode that can), as

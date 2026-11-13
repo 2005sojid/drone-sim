@@ -33,6 +33,7 @@ from enum import StrEnum
 import numpy as np
 
 from drone_sim.companion.runtime import CommandChannel, VisionPipeline, VisionResult
+from drone_sim.config import ConfigError
 from drone_sim.fc.controller import CRASHED, TIP_OVER, FlightMode, Sticks
 from drone_sim.vehicle import Vehicle
 
@@ -53,6 +54,11 @@ class Phase(StrEnum):
     OFF_PAD = "OFF PAD"  # gave up and landed in place
     CRASHED = "CRASHED"
     CANCELLED = "CANCELLED"
+    # Picking up with an arm (missions/pickup.py) instead of landing:
+    REACH = "REACH"  # arm out, down to the grip height
+    GRIP = "GRIP"  # the claw closing
+    LIFT = "LIFT"
+    PICKED = "PICKED"
 
 
 DONE = (Phase.LANDED, Phase.OFF_PAD, Phase.CRASHED, Phase.CANCELLED)
@@ -76,6 +82,10 @@ class LandingParams:
     hold_above_final: bool = False
     hint_xy: tuple[float, float] | None = None  # None: the target's true position
     hint_error_m: float = 1.5  # how wrong the pad's surveyed GPS coordinate is
+    # The search stays this close to the hint (None: 3 x hint_error_m + 1 m of odometry
+    # drift [E]): the pad is almost surely inside, and what lies beyond (trees, walls) is
+    # not the mission's business. The spiral used to grow to ~40 m at 8 m of height.
+    search_radius_m: float | None = None
     cruise_speed: float = 3.0
     search_speed: float = 1.5
     align_kp: float | None = None  # 1/s, position error -> velocity; None: from the FC gains
@@ -88,6 +98,9 @@ class LandingParams:
     lost_search_s: float = 10.0  # then search again
     max_retries: int = 3
     search_timeout_s: float = 90.0
+    # Flying to the hint: no 0.5 m closer in this long (a headwind the drone cannot beat)
+    # -> land in place rather than hang there until the battery failsafe.
+    progress_timeout_s: float = 20.0
     align_timeout_s: float = 60.0  # cannot settle over the pad (gusts): give up
     rate_hz: float = 20.0
 
@@ -149,6 +162,20 @@ class PrecisionLanding:
         self.vision = pipeline
         self.cmd = channel
         self.p = params or LandingParams()
+        # The least vision this mission flies on: it counts the target lost after
+        # lost_hold_s without a result, so two results must fit in that time. (A YOLO on a
+        # classic ESP32, one result in 7 s, searched until the battery or a tree ended it.)
+        # A refusal only when it surely cannot: for a classical detector the period is an
+        # empty frame's, a lower bound (a busy picture is slower; that shows in flight).
+        period = pipeline.result_period_s()
+        need = self.p.lost_hold_s / 2
+        if period > need:
+            raise ConfigError(
+                f"{pipeline.seeker.name} on {pipeline.device.name}: one result every "
+                f"{period:.1f} s, and a precision landing needs one at least every "
+                f"{need:.1f} s (it counts the target lost after {self.p.lost_hold_s:.0f} s "
+                "without one): use a faster computer or a lighter detector (aruco)"
+            )
         rng = np.random.default_rng(seed + 31)
         ang = rng.uniform(0, 2 * math.pi)
         err = abs(rng.normal(0, self.p.hint_error_m))
@@ -178,6 +205,11 @@ class PrecisionLanding:
         self._rise_alt: float | None = None  # lost below final_h: rise to this at once
         footprint = 2 * self.search_alt * math.tan(math.radians(cam.vertical_fov_deg) / 2)
         self.search_spacing = max(0.6 * footprint, 1.0)
+        r = self.p.search_radius_m
+        self.search_radius = r if r is not None else 3.0 * self.p.hint_error_m + 1.0
+        # The spiral's corners go no further than this from the hint (in x or y): the
+        # camera sees half a footprint beyond them; at least one ring.
+        self._search_reach = max(self.search_radius - footprint / 2, self.search_spacing)
 
         # A position loop must be clearly slower than the velocity loop under it, or the
         # cascade rings (PX4 keeps a ratio of ~2). Slow big-prop frames get a gentler one.
@@ -201,6 +233,8 @@ class PrecisionLanding:
         self._align_start: float | None = None
         self.alt_sp = self.search_alt
         self._waypoints: list[np.ndarray] = []
+        self._best_dist = math.inf  # flying to the hint: the closest it got, and when
+        self._best_t = 0.0
         self._next_tick = 0.0
         self._load_sum = 0.0
         self._load_n = 0
@@ -287,6 +321,8 @@ class PrecisionLanding:
         leg = 1
         for i in range(12):
             pos = pos + dirs[i % 4] * leg * self.search_spacing
+            if np.max(np.abs(pos - self.hint)) > self._search_reach + 1e-9:
+                break  # the corners only move outwards from here
             pts.append(pos.copy())
             if i % 2 == 1:
                 leg += 1
@@ -386,13 +422,22 @@ class PrecisionLanding:
                 return
 
         if ph is Phase.GOTO:
-            if self._fly_to(self.hint, p.cruise_speed) < 0.5:
+            dist = self._fly_to(self.hint, p.cruise_speed)
+            if dist < 0.5:
                 self._waypoints = self._spiral()
                 self._set(Phase.SEARCH, "target not in view at the hint")
+            elif dist < self._best_dist - 0.5 or self._best_dist == math.inf:
+                self._best_dist, self._best_t = dist, self.now
+            elif self.now - self._best_t > p.progress_timeout_s:
+                self._set(Phase.ABORT, f"no closer to the pad in {p.progress_timeout_s:.0f} s "
+                          f"({dist:.0f} m to go: a headwind?), landing in place")  # fmt: skip
+                return
         elif ph is Phase.SEARCH:
-            if not self._waypoints or self.now - self.phase_t > p.search_timeout_s:
+            if self.now - self.phase_t > p.search_timeout_s:
                 self._set(Phase.ABORT, "search failed, landing in place")
                 return
+            if not self._waypoints:  # the area flown without a sighting: once more
+                self._waypoints = [self.hint.copy(), *self._spiral()]
             if self._fly_to(self._waypoints[0], p.search_speed) < 0.4:
                 self._waypoints.pop(0)
         elif ph in (Phase.ALIGN, Phase.LOST, Phase.FINAL):
@@ -408,23 +453,39 @@ class PrecisionLanding:
                 vz = 0.0
             self.cmd.send(0.0, 0.0, -vz)
 
+    def steady(self) -> bool:
+        """Another condition for the commit (a pick-up wants the claw settled)."""
+        return True
+
+    def velocity_trim(self) -> np.ndarray:
+        """Added to the aligning velocity command (world x, y): a pick-up corrects the FC's
+        velocity error with it; a landing adds nothing."""
+        return np.zeros(2)
+
+    def aim_offset(self) -> np.ndarray:
+        """What goes over the target, from the body origin (world x, y): the drone itself
+        when landing, its claw when picking something up."""
+        return np.zeros(2)
+
     def _align(self, seen_recently: bool) -> None:
         p, est = self.p, self.v.estimate
         if self.target is None:
             return
-        err = self.target - self.odom[:2]
+        err = self.target - self.aim_offset() - self.odom[:2]
         dist = float(np.linalg.norm(err))
         h = self.height_above_pad()
         if self.phase is not Phase.FINAL:
             unseen = self.now - self.last_seen
             # Below final_h the target no longer fits the frame. Commit blind only when
             # close and not drifting: from here on nothing can correct the error.
-            drift = float(np.hypot(*est.velocity[:2]))
+            # (Less what the mission knows the estimate to be off by: see velocity_trim.)
+            drift = float(np.hypot(*(est.velocity[:2] - self.velocity_trim())))
             ye = self.yaw_error()
             yaw_ok = ye is None or abs(ye) < math.radians(p.yaw_tol_deg)
             if (h < self.final_h and unseen > 0.5 * p.lost_hold_s
                     and dist < min(0.15, 1.5 * self.commit_radius(h))
-                    and drift < min(0.15, p.commit_drift_mps) and yaw_ok):  # fmt: skip
+                    and drift < min(0.15, p.commit_drift_mps) and yaw_ok
+                    and self.steady()):  # fmt: skip
                 self._set(Phase.FINAL, f"target too close to see at {h:.2f} m, committing")
                 return
             if unseen > p.lost_hold_s:
@@ -461,7 +522,7 @@ class PrecisionLanding:
             if self.phase is Phase.LOST and seen_recently:
                 self._set(Phase.ALIGN, "target re-acquired")
             if (h < self.final_h and dist < self.commit_radius(h) and drift < p.commit_drift_mps
-                    and yaw_ok):  # fmt: skip
+                    and yaw_ok and self.steady()):  # fmt: skip
                 self._set(Phase.FINAL, f"committing at {h:.2f} m, error {dist:.2f} m")
 
         final = self.phase is Phase.FINAL
@@ -473,6 +534,7 @@ class PrecisionLanding:
         n = float(np.linalg.norm(vxy))
         if n > vmax:
             vxy *= vmax / n
+        vxy = vxy + self.velocity_trim()
         cone = 0.15 + 0.12 * h  # ~7 deg off the vertical: the target stays well in view
         rate = p.descent_fast if h > p.slow_below else p.descent_slow
         # Last stretch before the commit height: descend at full rate only within the commit

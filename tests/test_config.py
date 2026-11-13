@@ -3,7 +3,14 @@ import dataclasses
 import pytest
 import yaml
 
-from drone_sim.config import PROFILES_DIR, ConfigError, list_profiles, load_profile, parse_profile
+from drone_sim.config import (
+    LAYOUTS,
+    PROFILES_DIR,
+    ConfigError,
+    list_profiles,
+    load_profile,
+    parse_profile,
+)
 
 
 def test_shipped_profiles_exist():
@@ -13,7 +20,8 @@ def test_shipped_profiles_exist():
 def test_profile_loads_and_mass_adds_up(cfg):
     total_g = sum(m for _, m in cfg.mass_breakdown_g())
     assert cfg.mass_kg == pytest.approx(total_g / 1000)
-    assert cfg.frame.layout == "quad_x"
+    assert cfg.frame.layout in LAYOUTS  # quad_x, and hex_x for the heavy hexa
+    assert len(cfg.frame.motor_positions()) == cfg.frame.motor_count
     assert cfg.camera.vertical_fov_deg < cfg.camera.fov_deg
 
 

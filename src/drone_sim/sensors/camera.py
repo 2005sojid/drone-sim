@@ -167,14 +167,21 @@ class CameraSensor:
             model, *self.render_size, SENSOR_SAMPLES, SENSOR_SHADOW, SENSOR_SHADOW_RANGE_M
         )
 
-        # Extrinsics in the body frame (fixed mount), read from the model.
+        # Extrinsics in the body frame, read from the model: once for a camera on the frame,
+        # every frame for one on an arm (the arm's joint angles are known to the computer:
+        # serial servos report them, hobby ones are where they were told within ~0.5 deg).
+        self.body_id = body_id
+        self.on_arm = int(model.cam_bodyid[self.cam_id]) != body_id
         mujoco.mj_forward(model, data)
-        r_wb = data.xmat[body_id].reshape(3, 3)
-        r_wc = data.cam_xmat[self.cam_id].reshape(3, 3)
-        self.cam_to_body = r_wb.T @ r_wc @ _MJ_TO_CV
-        self.cam_pos_body = r_wb.T @ (data.cam_xpos[self.cam_id] - data.xpos[body_id])
+        self._extrinsics(data)
         self._noise_bank: np.ndarray | None = None
         self._ae: float | None = None  # auto exposure: brightness factor it has settled on
+
+    def _extrinsics(self, data: mujoco.MjData) -> None:
+        r_wb = data.xmat[self.body_id].reshape(3, 3)
+        r_wc = data.cam_xmat[self.cam_id].reshape(3, 3)
+        self.cam_to_body = r_wb.T @ r_wc @ _MJ_TO_CV
+        self.cam_pos_body = r_wb.T @ (data.cam_xpos[self.cam_id] - data.xpos[self.body_id])
 
     def close(self) -> None:
         close_renderer(self.renderer)
@@ -253,6 +260,8 @@ class CameraSensor:
         return out.astype(np.uint8)
 
     def capture(self, data: mujoco.MjData, truth: DroneState, estimate: DroneState) -> Frame:
+        if self.on_arm:
+            self._extrinsics(data)
         fovy = self.model.cam_fovy[self.cam_id]
         self.model.cam_fovy[self.cam_id] = self.render_fovy  # the render with its margin
         try:

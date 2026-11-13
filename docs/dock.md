@@ -38,33 +38,46 @@ forgives about three times the error the drone makes.
 50 flights each, 95 % Wilson intervals, laminate floor unless said. The micro at home,
 the 3S build in a yard (its own dock, built by `design()` for its feet).
 
-| Setup | Charging | 95 % CI | Landing offset p50 / p90 | Why the misses |
-|---|---|---|---|---|
-| **strips_aligned** (recommended) | **49/50** | 90–100 % | 3.1 / 7.1 cm | crashed ×1 (seed 27, below) |
-| strips, any heading | 47/50 | 84–98 % | 3.3 / 7.3 cm | one polarity only ×2, tilted 11° ×1 |
-| plates | 31/50 | 48–74 % | 3.1 / 7.8 cm | one polarity only ×18, no foot on a contact ×1 |
-| funnel | 18/50 | 24–50 % | 4.0 / 10.3 cm | no foot on a contact ×22, one polarity only ×6, tilted 14° ×1 |
-| carpet | 48/50 | 87–99 % | 2.8 / 7.2 cm | no foot on a contact ×1, one polarity only ×1 |
-| plain floor (smooth tiles) | 0/50 | 0–7 % | — | crashed ×50 (drifted into a wall: prop strike) |
-| fan, 0.5 m/s | 49/50 | 90–100 % | 3.3 / 6.8 cm | no foot on a contact ×1 |
-| fan, 1 m/s | 50/50 | 93–100 % | 5.0 / 10.1 cm | |
-| friction 0.3 / 0.5 | 49/50, 48/50 | 87–100 % | 3.4 / 7.3, 3.0 / 6.9 cm | crashed ×1 each (seed 27), tilted 11° ×1 |
-| rigid feet | 31/50 | 48–74 % | 3.1 / 7.1 cm | one polarity only ×18, crashed ×1 (seed 27) |
-| remembered dock position 0.6 m off | 48/50 | 87–99 % | 3.2 / 8.8 cm | no foot on a contact ×1, one polarity only ×1 |
-| VL53L0X (sold locally) instead of VL53L1X | 49/50 | 90–100 % | 3.1 / 7.1 cm | crashed ×1 (seed 27) |
-| 3S, grass yard | 49/50 | 90–100 % | 2.7 / 5.0 cm | one polarity only ×1 |
-| 3S, grass yard, strips any heading | 50/50 | 93–100 % | 2.7 / 5.1 cm | |
-| 3S, grass yard, wind 3 m/s | 46/50 | 81–97 % | 5.0 / 9.0 cm | one polarity only ×4 |
-| 3S, paving, sun on the rangefinder | 50/50 | 93–100 % | 2.8 / 5.2 cm | |
+**A landing that does not charge is flown again.** The drone reads the charger's CHRG pin
+(the TP4056 pulls it low while current flows). On the dock with no charge current it
+takes off and lands again from where it sits (the dock right under it), up to twice, 60 s
+each. Not after a prop strike or a crash. "First" is the first landing alone, "charging"
+the end result.
 
-<sub>Measured 2026-11-12, after the audit (measured motor lag, the FC's D term, a
-rangefinder that sees the dock, no compass on the micro, zero-velocity updates on the
-ground).</sub>
+| Setup | First | Charging | 95 % CI | Landings: 1 / 2 / 3 | Offset p50 / p90 | Why the misses |
+|---|---|---|---|---|---|---|
+| **strips_aligned** (recommended) | 49/50 | **50/50** | 93–100 % | 49 / 1 / 0 | 3.2 / 7.1 cm | |
+| strips, any heading | 47/50 | 50/50 | 93–100 % | 47 / 3 / 0 | 3.6 / 6.9 cm | |
+| plates | 30/50 | 45/50 | 79–96 % | 30 / 10 / 10 | 2.4 / 6.3 cm | one polarity only ×4, no foot on a contact ×1 |
+| funnel | 17/50 | 31/50 | 48–74 % | 18 / 8 / 24 | 2.4 / 11.5 cm | no foot on a contact ×17, crashed ×1, tilted 11° ×1 |
+| carpet | 49/50 | 50/50 | 93–100 % | 49 / 1 / 0 | 3.2 / 6.5 cm | |
+| plain floor (smooth tiles) | 0/50 | 0/50 | 0–7 % | — | — | crashed ×50 (no texture for the flow sensor: drifts into a wall) |
+| fan, 0.5 m/s | 49/50 | 50/50 | 93–100 % | 49 / 1 / 0 | 3.1 / 7.5 cm | |
+| fan, 1 m/s | 45/50 | 50/50 | 93–100 % | 45 / 5 / 0 | 4.4 / 7.7 cm | |
+| friction 0.3 / 0.5 | 50/50, 49/50 | 50/50, 50/50 | 93–100 % | 50 / 0 / 0, 49 / 1 / 0 | 3.4 / 8.3, 3.2 / 6.9 cm | |
+| rigid feet | 32/50 | 50/50 | 93–100 % | 32 / 10 / 8 | 4.3 / 7.6 cm | |
+| remembered dock position 0.6 m off | 50/50 | 50/50 | 93–100 % | 50 / 0 / 0 | 3.7 / 8.1 cm | |
+| VL53L0X (sold locally) instead of VL53L1X | 49/50 | 50/50 | 93–100 % | 49 / 1 / 0 | 3.2 / 7.1 cm | |
+| 3S, grass yard | 48/50 | 50/50 | 93–100 % | 48 / 2 / 0 | 2.5 / 4.6 cm | |
+| 3S, grass yard, strips any heading | 49/50 | 50/50 | 93–100 % | 49 / 1 / 0 | 2.3 / 4.9 cm | |
+| 3S, grass yard, wind 3 m/s | 44/50 | 50/50 | 93–100 % | 44 / 6 / 0 | 5.0 / 9.2 cm | |
+| 3S, paving, sun on the rangefinder | 49/50 | 49/50 | 90–100 % | 50 / 0 / 0 | 3.2 / 5.7 cm | crashed ×1 |
 
-No landing in these 850 shorted the supply (a foot across a gap).
+<sub>Measured 2026-11-13 on fresh seeds (3000–3049), with the retry. The offset is the last
+landing's. The first-landing column matches the run before the retry (2026-11-12, seeds
+0–49) within the noise discussed below: strips_aligned 49, plates 31, funnel 18, rigid
+feet 31.</sub>
 
-**The one crash, and how much a difference between runs means.** The five crashes
-outside the plain floor are all seed 27, the same room: with its 72 ms motors the micro
+The retry turns most "landed but not charging" into charging: a second landing is
+independent of the first (another offset, another foot on another strip). It helps most
+where the geometry is unforgiving (rigid feet 32 → 50, plates 30 → 45); on a funnel it
+cannot help much, because a funnel's miss is a foot in no contact at all, and that recurs.
+Each extra landing is a short hop from the dock it sits on (60 s at most).
+
+No landing in these 850 runs shorted the supply (a foot across a gap).
+
+**A crash in the run before (seeds 0–49), and how much a difference between runs
+means.** There the five crashes outside the plain floor were all seed 27, the same room: with its 72 ms motors the micro
 arrives at the hold height (just above the commit height) at the full 0.35 m/s and
 overshoots it to 6 cm, where the flow sensor is out of focus; the estimate drifts 0.4 m,
 it loses the dock and hits the furniture. Slowing down onto the hold height removed that
@@ -79,26 +92,28 @@ known weakness of the micro's slow motors.
 
 **Strips, not two plates.** Two plates either side of a slit need the drone square to the
 slit with its left feet on one plate and its right feet on the other: it forgives only
-±2.1 cm across the slit. Flown: 31 of 50. Strips repeat, so wherever the drone lands, some
+±2.1 cm across the slit. Flown: 30 of 50 at the first landing (45 with the retry). Strips repeat, so wherever the drone lands, some
 foot is on each polarity.
 
 **Turned 30°.** Square to the strips, both pairs of feet share one phase: when one foot
 lands in a gap, its partner does too. In flight they ended in two gaps at once 8 % of the
 time (a domed foot slides off a 0.1 mm copper edge into the groove). Turned 30°, each foot
 has its own phase, and a 42 mm pitch puts feet on both polarities wherever it lands.
-Strips with any heading (`strips`, a 44 mm pitch) are almost as good (47 of 50) and need
-no heading control.
+Strips with any heading (`strips`, a 44 mm pitch) are almost as good (47 of 50 at the
+first landing, 50 with the retry) and need no heading control.
 
 **A funnel does not work for the micro.** Sloped walls that slide the feet into a pocket
 are the textbook answer. But the micro's props turn only 23.6 mm above its feet and reach
 55 mm from its centre; tipping 15° on a wall brings a prop tip 14 mm lower. Walls must stay
 under ~10 mm, and at 30° (steep enough to slide on at a friction of 0.4) they reach only
 14 mm past the pocket: they centre a drone that lands within ~1.6 cm, which it does anyway.
-Flown: 18 of 50, most misses with no foot on a contact.
+Flown: 17 of 50 at the first landing, 31 with the retry: most misses leave no foot on a
+contact, and a second landing in the same pocket does the same.
 
 **Sprung feet.** A rigid four-legged frame stands on two diagonal feet over a 0.1 mm copper
 step; the other two hang in the air and may be the only ones on a polarity. Flown with
-rigid feet: 31 of 50. Feet that give 0.5 mm all touch.
+rigid feet: 32 of 50 at the first landing (50 with the retry, often two of them). Feet
+that give 0.5 mm all touch.
 
 **A small marker in a hole.** The big marker leaves the camera's view in the last
 ~0.7 m. The small one stays in view almost to touchdown, so the drone aligns until ~10 cm
@@ -138,7 +153,7 @@ Not simulated; from datasheets, to check on the bench.
 - **A polyfuse (~0.5 A hold) in the dock supply.** A foot across a gap shorts it; the sim
   had none in 850 landings, but on a real board it will happen.
 - **Know that it charges.** TP4056's CHRG pin to a GPIO: if it is not charging a few
-  seconds after landing, take off and try again. The sim does not fly that retry yet.
+  seconds after landing, take off and try again. The sim flies that retry (Results).
 - **The 3S build** charges a 3S pack, which needs a balance charger, not a TP4056. The sim
   checks its landing and contacts only.
 
@@ -163,7 +178,6 @@ Not modelled:
   drifts: 0 of 50. Put the dock on a patterned mat.
 - **The board's flatness.** A warped board leaves a foot higher than its 0.5 mm travel.
 - **The charging itself**, contact resistance, sparks on touchdown.
-- **Retries** after a landing that does not charge.
 
 ## Reproduce
 

@@ -49,6 +49,54 @@ class Mixer:
         self.inverse = np.linalg.pinv(self.allocation)
         # How collective thrust splits between motors (1/n each on a symmetric frame).
         self.share = self.inverse[:, 0].copy()
+        self.restore()
+
+    def restore(self) -> None:
+        """All motors in the allocation again (a rebooted FC has forgotten any failure)."""
+        self.inverse = np.linalg.pinv(self.allocation)
+        self.share = self.inverse[:, 0].copy()
+        self.failed = np.zeros(self.allocation.shape[1], dtype=bool)
+        self._ok: np.ndarray | None = None  # the motors still turning, once one has stopped
+
+    def opposite(self, motor: int) -> int | None:
+        """The motor diametrically opposite ``motor`` with the other spin, if there is one."""
+        y, x = self.allocation[1], -self.allocation[2]
+        spin = self.allocation[3]
+        d = np.hypot(x + x[motor], y + y[motor])
+        j = int(np.argmin(d))
+        tol = 0.02 * float(np.hypot(x[motor], y[motor]))
+        return j if j != motor and d[j] <= tol and spin[j] * spin[motor] < 0 else None
+
+    def remove(self, motor: int) -> list[int]:
+        """Fly on without ``motor`` (it has stopped), as PX4's CA_FAILURE_MODE 1: the motor
+        opposite it is stopped too, so the rest stay symmetric with no yaw bias (on a hexa:
+        four motors). A hexa with only the failed one gone cannot hold all axes (Du, Quan &
+        Cai 2013). Returns the motors taken out; empty if the rest cannot fly (a quad)."""
+        out = [motor]
+        opp = self.opposite(motor)
+        if opp is not None and not self.failed[opp]:
+            out.append(opp)
+        failed = self.failed.copy()
+        failed[out] = True
+        alloc = self.allocation.copy()
+        alloc[:, failed] = 0.0
+        tol = 1e-9 * float(np.abs(alloc).max())
+        if np.linalg.matrix_rank(alloc[:3], tol=tol) < 3:
+            return []  # thrust, roll and pitch are no longer independent
+        if np.linalg.matrix_rank(alloc, tol=tol) == 4:
+            inverse = np.linalg.pinv(alloc)
+        else:
+            # Yaw is lost (a hexa on four: opposite motors spin opposite ways, so turning
+            # would roll it). Hold thrust, roll and pitch; the heading drifts, as PX4 warns.
+            inverse = np.zeros_like(self.inverse)
+            inverse[:, :3] = np.linalg.pinv(alloc[:3])
+        share = inverse[:, 0]
+        if np.any(share[~failed] <= 1e-9):
+            return []
+        self.failed, self.inverse = failed, inverse
+        self.share = np.where(failed, 0.0, share)
+        self._ok = ~failed
+        return out
 
     def thrust_limits(self, voltage: float) -> tuple[float, float]:
         f_min = float(self.rotors.thrust(self.rotors.steady_omega(self.idle_throttle, voltage)))
@@ -57,7 +105,10 @@ class Mixer:
     def mix(self, collective: float, torque: np.ndarray, voltage: float) -> tuple[np.ndarray, dict]:
         """Returns ESC throttles (one per motor) and a dict describing saturation."""
         f_min, f_max = self.thrust_limits(voltage)
-        inv = self.inverse
+        ok = self._ok
+        # With a stopped motor the limits below hold for the others only (it gets idle).
+        inv = self.inverse if ok is None else self.inverse[ok]
+        share = self.share if ok is None else self.share[ok]
         d_rp = inv @ np.array([0.0, torque[0], torque[1], 0.0])
         d_yaw = inv @ np.array([0.0, 0.0, 0.0, torque[2]])
 
@@ -65,7 +116,6 @@ class Mixer:
         # motor: f_min <= c*share_i + s*d_i <= f_max. For every pair (i, j) that needs
         # f_max/share_j - f_min/share_i >= s * (d_j/share_j - d_i/share_i). Scaling keeps the
         # torque's direction (a lopsided frame with an uneven share included).
-        share = self.share
         r = d_rp / share
         k = r[None, :] - r[:, None]  # [i, j] = d_j/share_j - d_i/share_i
         room = f_max / share[None, :] - f_min / share[:, None]
@@ -89,9 +139,18 @@ class Mixer:
                 yaw_scale = min(yaw_scale, (f_min - fi) / dy)
         yaw_scale = max(yaw_scale, 0.0)
         f = clip(f + yaw_scale * d_yaw, f_min, f_max)
+        if ok is not None:
+            full = np.full(len(ok), f_min)
+            full[ok] = f
+            f = full
 
         throttle = self.rotors.throttle_for_thrust(f, voltage)
         throttle = clip(throttle, self.idle_throttle, 1.0)
+        if ok is not None:
+            # Out of the allocation: stopped, not idling (PX4 stops the opposite motor; an
+            # idling one would push and twist the frame the allocation assumes it does not).
+            throttle = np.where(ok, throttle, 0.0)
+            f = np.where(ok, f, 0.0)
         info = {
             "thrusts": f,
             "rp_scale": rp_scale,

@@ -16,6 +16,7 @@ import numpy as np
 from drone_sim.config import DroneConfig, air_density
 from drone_sim.fastmath import clip
 from drone_sim.physics.airframe import Airframe
+from drone_sim.physics.arm import ArmDriver
 from drone_sim.physics.battery import Battery
 from drone_sim.physics.propulsion import (
     RotorModel,
@@ -88,6 +89,22 @@ class DroneState:
         return round(-math.degrees(self.euler[2])) % 360
 
 
+def _stowed_balance(model: mujoco.MjModel, cfg: DroneConfig) -> tuple[float, float, float]:
+    """Where the frame's own centre of mass must sit (body frame) for the whole drone's to
+    be at the body origin with the arm stowed."""
+    data = mujoco.MjData(model)
+    b = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, DRONE_BODY)
+    ArmDriver(model, data, cfg.arm)  # (its reset puts the arm stowed)
+    mujoco.mj_forward(model, data)
+    rot = data.xmat[b].reshape(3, 3)
+    moment = np.zeros(3)
+    for body in range(model.nbody):
+        if body != b and model.body_rootid[body] == b:
+            moment += model.body_mass[body] * (rot.T @ (data.xipos[body] - data.xpos[b]))
+    com = -moment / model.body_mass[b]
+    return float(com[0]), float(com[1]), float(com[2])
+
+
 def quat_to_euler(q: np.ndarray) -> np.ndarray:
     w, x, y, z = q
     roll = math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y))
@@ -125,9 +142,12 @@ class DroneSim:
         self.airframe = Airframe.from_config(cfg)
         self.n = self.airframe.motor_count
         self.rotors = RotorModel.from_config(cfg, ambient_c)
-        if scene is None:
-            xml, assets = build_mjcf(cfg, timestep), scene_assets()
-        else:
+
+        def compile_scene(com=(0.0, 0.0, 0.0)) -> mujoco.MjModel:
+            if scene is None:
+                return mujoco.MjModel.from_xml_string(
+                    build_mjcf(cfg, timestep, drone_com=com), scene_assets()
+                )
             xml = build_mjcf(
                 cfg,
                 timestep,
@@ -144,9 +164,17 @@ class DroneSim:
                 headlight=scene.headlight,
                 sky=scene.sky,
                 fill=scene.fill,
+                drone_com=com,
             )
-            assets = scene_assets() | scene.assets
-        self.model = mujoco.MjModel.from_xml_string(xml, assets)
+            return mujoco.MjModel.from_xml_string(xml, scene_assets() | scene.assets)
+
+        self.model = compile_scene()
+        if cfg.arm is not None:
+            # A builder balances a drone with an arm on one side (the battery slides the
+            # other way): the centre of mass is under the rotors' centre with the arm
+            # stowed. Moved out, the arm moves it, and the controller has to hold that.
+            # (In the XML, compiled again: MuJoCo's collision tree lives in that frame.)
+            self.model = compile_scene(_stowed_balance(self.model, cfg))
         self.wind_cfg = wind
         # Induced velocity in hover: the scale of the vortex ring state.
         self._v_hover = float(
@@ -156,9 +184,15 @@ class DroneSim:
         self.avionics_power_w = cfg.avionics_power_w
         self.data = mujoco.MjData(self.model)
         self.body_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, DRONE_BODY)
+        m = self.model
+        # The frame's own geoms (legs, body, props), and the drone with its arm: an arm
+        # hitting something fast is a crash too, but only the frame on something is "on
+        # the ground" to the estimator (a claw on a box is not a landing).
+        self.frame_geoms = {g for g in range(m.ngeom) if m.geom_bodyid[g] == self.body_id}
         self.drone_geoms = {
-            g for g in range(self.model.ngeom) if self.model.geom_bodyid[g] == self.body_id
+            g for g in range(m.ngeom) if m.body_rootid[m.geom_bodyid[g]] == self.body_id
         }
+        self.arm = ArmDriver(m, self.data, cfg.arm) if cfg.arm is not None else None
         geom = mujoco.mjtObj.mjOBJ_GEOM  # prop geom -> its motor
         self.prop_geoms = {
             mujoco.mj_name2id(self.model, geom, f"prop{i}"): i for i in range(self.n)
@@ -184,6 +218,8 @@ class DroneSim:
     # ---- lifecycle ---------------------------------------------------------------------
     def reset(self) -> None:
         mujoco.mj_resetData(self.model, self.data)
+        if self.arm is not None:
+            self.arm.reset()
         mujoco.mj_forward(self.model, self.data)
         self.battery = Battery(self.cfg.battery, ambient_c=self.ambient_c)
         self.thermal = PowertrainThermal(self.cfg, self.rotors, self.ambient_c)
@@ -207,7 +243,8 @@ class DroneSim:
         self._range = float("nan")  # the downward rangefinder's last sample
         self._range_next = 0.0
         self._prev_speed = 0.0
-        self._in_contact = self._touching()
+        self._in_contact = self._touching(self.drone_geoms)
+        self._frame_contact = self._touching(self.frame_geoms)
         # Random processes restart from the seed: a reset run repeats a fresh one exactly.
         self.wind = Wind(self.wind_cfg, seed=self.seed + 1)
         self._rng = np.random.default_rng(self.seed + 7)  # vortex-ring buffeting
@@ -265,6 +302,12 @@ class DroneSim:
         self.motor_current = motor_current
         battery_current = float(np.sum(rot.battery_current(u, voltage, self.omega)))
         battery_current += self.avionics_power_w / max(voltage, 1e-3)
+        if self.arm is not None:
+            self.arm.step(dt, self.time)
+            battery_current += self.arm.power_w / max(voltage, 1e-3)
+            for text in self.arm.events:
+                self._event(text)
+            self.arm.events.clear()
         was_hot = self.battery.temp_c
         self.battery.step(battery_current, dt, airspeed=airspeed)
         for limit in BATTERY_WARN_C:
@@ -288,8 +331,12 @@ class DroneSim:
         drag_b[:2] -= self._rotor_drag * total * v_b[:2]
         force_b = np.array([0.0, 0.0, total]) + drag_b
 
-        d.xfrc_applied[self.body_id, :3] = R @ force_b
-        d.xfrc_applied[self.body_id, 3:] = R @ torque_b
+        force_w = R @ force_b
+        d.xfrc_applied[self.body_id, :3] = force_w
+        # MuJoCo applies it at the body's centre of mass; the rotors' torques are about
+        # the body origin (they differ on a frame balanced for its arm).
+        lever = pos - d.xipos[self.body_id]
+        d.xfrc_applied[self.body_id, 3:] = R @ torque_b + np.cross(lever, force_w)
 
         self._prev_speed = float(np.linalg.norm(vel_w))
         mujoco.mj_step(self.model, d)
@@ -305,6 +352,11 @@ class DroneSim:
             return np.ones(self.n)
         loss = self.vrs * (VRS_THRUST_LOSS + VRS_FLUCTUATION * self._vrs_noise)
         return np.clip(1.0 - loss, 0.3, 1.1)
+
+    def fail_motor(self, motor: int) -> None:
+        """Motor ``motor`` (0-based) stops: a burned winding, a dead ESC, a cut wire."""
+        self.thermal.motor_dead[motor] = True
+        self._event(f"motor {motor + 1} stopped")
 
     def _event(self, text: str) -> None:
         self.events.append((self.time, text))
@@ -362,11 +414,15 @@ class DroneSim:
             return floor
         return np.where(near, np.maximum(floor, ground_effect_factor(above, r)), floor)
 
-    def _touching(self) -> bool:
+    def _touching(self, geoms: set[int], drone: set[int] | None = None) -> bool:
+        """Some of ``geoms`` touch something that is not the drone (``drone``: what counts
+        as the drone, by default its own geoms)."""
         d = self.data
+        drone = self.drone_geoms if drone is None else drone
         for i in range(d.ncon):
             c = d.contact[i]
-            if (c.geom1 in self.drone_geoms) != (c.geom2 in self.drone_geoms):
+            a, b = c.geom1, c.geom2
+            if (a in geoms and b not in drone) or (b in geoms and a not in drone):
                 return True
         return False
 
@@ -385,7 +441,13 @@ class DroneSim:
         return False
 
     def _check_crash(self) -> None:
-        touching = self._touching()
+        # A box held in the claw is part of the drone: its fingers touch it all the time,
+        # and that must not hide the drone (or the box) hitting something.
+        ours = self.drone_geoms
+        if self.arm is not None and self.arm.holding:
+            ours = ours | self.arm.cargo_geoms
+        touching = self._touching(ours, ours)
+        self._frame_contact = touching if self.arm is None else self._touching(self.frame_geoms)
         if self.crashed:
             self._in_contact = touching
             return
@@ -443,7 +505,7 @@ class DroneSim:
             motor_rpm=self.omega * 60 / (2 * math.pi),
             motor_thrust=self.thrusts.copy(),
             throttle=self.throttle.copy(),
-            in_contact=self._in_contact,
+            in_contact=self._frame_contact,
             crashed=self.crashed,
             crash_reason=self.crash_reason,
             wind=self._air.copy(),

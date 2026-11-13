@@ -40,6 +40,10 @@ MICRO_FOOT_SPAN = 0.0456  # the micro's feet (the docks are drawn for it)
 MIN_START_M = 1.5
 DRIFT_MARGIN_M = 0.3  # optical-flow odometry over a few metres of flight [E]
 SETTLE_S = 1.0  # after the touchdown: let the feet slide and stop before judging
+# Landed but not charging (the TP4056's CHRG pin stays high: no current from the dock):
+# take off and land again, this many times. Each try has this long.
+CHARGE_RETRIES = 2
+RETRY_TIME_S = 60.0
 
 
 @dataclass
@@ -49,6 +53,8 @@ class DockingReport:
     dock_name: str
     surface: str
     start_m: float  # start point to the dock
+    attempts: int = 1  # landings flown (a retry follows one that did not charge)
+    first_charging: bool = False  # whether the first landing charged
 
     @property
     def charging(self) -> bool:
@@ -232,11 +238,13 @@ def fly_docking(
     foot_travel_m: float = FOOT_TRAVEL_M,
     commit_radius_m: float = 0.03,
     commit_drift_mps: float = 0.1,
+    charge_retries: int = CHARGE_RETRIES,
 ) -> DockingReport:
     """One docking flight. ``draft_mps``: indoors a fan or an open window (no height
     profile), outdoors the wind at 10 m. ``hint_error_m``: how far the drone's memory of
     the dock is off (None: 0.3 m indoors, odometry over a few metres; 1.0 m in a yard) [E].
-    ``foot_travel_m``: the feet's spring travel (0: rigid feet)."""
+    ``foot_travel_m``: the feet's spring travel (0: rigid feet). ``charge_retries``: landed
+    but no charge current (the CHRG pin), take off and land again up to this many times."""
     from drone_sim.vehicle import Vehicle
 
     cfg = profile if isinstance(profile, DroneConfig) else load_profile(profile)
@@ -263,16 +271,50 @@ def fly_docking(
         detector=detector,
         target=target,
     )
-    result = None
-    if landing.error_m is not None:
+
+    def settle():
         t_end = vehicle.state.time + SETTLE_S
         while vehicle.state.time < t_end and not vehicle.state.crashed:
             vehicle.step()
             monitor.watch()
-        result = monitor.result(sim.body_id)
+        res = monitor.result(sim.body_id)
         if vehicle.state.crashed:  # it fell over while settling
-            result = dataclasses.replace(result, charging=False, reason="crashed while settling")
-    return DockingReport(landing, result, d.name, room.surface, float(np.hypot(sx - dx, sy - dy)))
+            res = dataclasses.replace(res, charging=False, reason="crashed while settling")
+        return res
+
+    result = settle() if landing.error_m is not None else None
+    attempts = 1
+    first = result is not None and result.charging
+    # The drone reads the charger's CHRG pin: on the ground with no charge current, it tries
+    # again from where it sits, the dock right under it (its own position is the hint). Not
+    # after a prop strike (a damaged prop) or a crash.
+    # Only after a landing on the dock (LANDED): a mission that gave up landed in place,
+    # maybe metres away, and "the dock under it" would be wrong.
+    while (result is not None and not result.charging and not result.prop_strike
+           and landing.phase.value == "LANDED" and not vehicle.state.crashed
+           and attempts <= charge_retries):  # fmt: skip
+        attempts += 1
+        est = vehicle.estimate.position
+        retry = dataclasses.replace(
+            params, hint_xy=(float(est[0]), float(est[1])), hint_error_m=0.0
+        )
+        landing = run_landing(
+            vehicle,
+            retry,
+            seed=seed + 101 * attempts,
+            max_time=vehicle.state.time + RETRY_TIME_S,
+            on_step=lambda _m: monitor.watch(),
+            detector=detector,
+            target=target,
+        )
+        if landing.phase.value == "CANCELLED":  # could not take off (tilted): stay
+            break
+        if landing.error_m is None:  # did not get down within the try: the last result stands
+            break
+        result = settle()
+    return DockingReport(
+        landing, result, d.name, room.surface, float(np.hypot(sx - dx, sy - dy)), attempts, first
+    )
 
 
 # ---- many flights ----------------------------------------------------------------------------
@@ -397,6 +439,8 @@ def fly_case(case: Case, seed: int) -> dict:
         "prop_strike": False if d is None else d.prop_strike,
         "flight_time_s": round(r.landing.flight_time_s, 1),
         "start_m": round(r.start_m, 2),
+        "attempts": r.attempts,
+        "first_charging": r.first_charging,
     }
 
 

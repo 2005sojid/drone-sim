@@ -298,8 +298,9 @@ class CameraConfig:
 class SensorsConfig:
     """How well the flight controller knows where it is. Defaults: GPS + barometer."""
 
-    # "gps" (outdoors), "flow" (optical flow + rangefinder) or "none" (IMU only: no
-    # position hold, no GUIDED mode)
+    # "gps" (outdoors), "flow" (optical flow + rangefinder), "gps+flow" (both, as PX4's
+    # EKF2 fuses them: GPS for position, the better of the two for velocity, flow low
+    # down) or "none" (IMU only: no position hold, no GUIDED mode)
     velocity_source: str = "gps"
     baro: bool = True  # a barometer; without it (or a rangefinder) there is no ALT_HOLD
     gps_pos_noise_m: float = 0.7  # slowly wandering position error (1 sigma)
@@ -349,6 +350,25 @@ class ComponentConfig:
     power_w: float = 0.0
 
 
+@dataclass(frozen=True)
+class ArmConfig:
+    """A two-joint arm with a claw under the drone (physics/arm.py). Servos are named from
+    physics.arm.SERVOS (their datasheet torque, speed, mass)."""
+
+    servo: str = "ds3218"  # shoulder and elbow
+    claw_servo: str = "mg996r"
+    upper_mm: float = 150.0  # shoulder to elbow
+    fore_mm: float = 150.0  # elbow to the claw
+    link_g: float = 20.0  # each link: a 16 mm carbon tube and its brackets [E]
+    claw_g: float = 60.0  # the claw without its servo, fingers included [E]
+    finger_mm: float = 55.0
+    opening_mm: float = 130.0  # jaws fully open
+    mount_x_mm: float = 0.0  # the shoulder, forward of the body centre
+    # Servo signal rate: 50 Hz PWM for hobby servos; a serial bus (STS, Dynamixel) is
+    # faster, but the servo's own loop is what limits it.
+    update_hz: float = 50.0
+
+
 BF_RATES = (70.0, 670.0, 0.0)
 RATE_AXES = ("roll", "pitch", "yaw")
 
@@ -377,6 +397,12 @@ class FlightControllerConfig:
     # Motors ramp from idle to full authority over this long when they first leave idle,
     # like ArduPilot's MOT_SPOOL_TIME (0.5 s) / PX4's spool-up: no current punch at takeoff.
     spool_up_s: float = 0.5
+    # A stopped motor: with per-motor current telemetry (DShot / DroneCAN) the FC sees it
+    # and flies on the others, as PX4's FD_ACT_EN + CA_FAILURE_MODE 1 (on a hexa the
+    # opposite motor stops too). This is how long the current must be gone first; PX4:
+    # "a few hundred milliseconds at best, and about a second in practice". 0: not
+    # detected (PX4's and Betaflight's default; a quad cannot fly on three anyway).
+    motor_failure_detect_s: float = 0.0
     # Optional manual overrides of the auto-derived gains, e.g. {"rate_kp": 20.0}.
     gains: dict[str, float] = field(default_factory=dict)
     # ACRO stick rates, Betaflight "Actual" style: (centre deg/s, max deg/s, expo 0..1) for
@@ -407,6 +433,7 @@ class DroneConfig:
     link: LinkConfig = field(default_factory=LinkConfig)
     ground_station: ComputeConfig = GROUND_STATION
     source: Path | None = None
+    arm: ArmConfig | None = None
 
     @property
     def motor_count(self) -> int:
@@ -427,6 +454,10 @@ class DroneConfig:
         if self.compute is not None:
             items.append((f"compute ({self.compute.name})", self.compute.mass_g))
         items.extend((c.name, c.mass_g) for c in self.components)
+        if self.arm is not None:
+            from drone_sim.physics.arm import arm_parts_g  # (it imports this module)
+
+            items.extend(arm_parts_g(self.arm))
         return items
 
     @property
@@ -648,9 +679,11 @@ def parse_profile(raw: dict[str, Any], source: Path | None = None) -> DroneConfi
         )
         ground = _check_compute(ground, f"{where} [ground_station]")
     sensors = _build(SensorsConfig, raw.get("sensors", {}) or {}, f"{where} [sensors]")
-    if sensors.velocity_source not in ("gps", "flow", "none"):
-        raise ConfigError(f"{where} [sensors]: velocity_source must be 'gps', 'flow' or 'none'")
-    if sensors.velocity_source == "flow" and sensors.rangefinder_max_m <= 0:
+    if sensors.velocity_source not in ("gps", "flow", "gps+flow", "none"):
+        raise ConfigError(
+            f"{where} [sensors]: velocity_source must be 'gps', 'flow', 'gps+flow' or 'none'"
+        )
+    if "flow" in sensors.velocity_source and sensors.rangefinder_max_m <= 0:
         raise ConfigError(f"{where} [sensors]: optical flow needs a rangefinder_max_m > 0")
     link = _build(LinkConfig, raw.get("link", {}) or {}, f"{where} [link]")
     if link.loss_burst < 1:
@@ -667,6 +700,12 @@ def parse_profile(raw: dict[str, Any], source: Path | None = None) -> DroneConfi
     components = tuple(
         _build(ComponentConfig, c, f"{where} [components]") for c in raw.get("components", []) or []
     )
+    arm = None
+    if raw.get("arm") is not None:
+        arm = _build(ArmConfig, _section(raw, "arm", where), f"{where} [arm]")
+        from drone_sim.physics.arm import check_arm  # (it imports this module)
+
+        check_arm(arm, f"{where} [arm]")
     fc = _build(FlightControllerConfig, raw.get("fc", {}) or {}, f"{where} [fc]")
     fc = dataclasses.replace(fc, acro_rates=_parse_rates(fc.acro_rates, f"{where} [fc]"))
     if fc.land_speed_mps < 0.4:
@@ -691,6 +730,7 @@ def parse_profile(raw: dict[str, Any], source: Path | None = None) -> DroneConfi
         link=link,
         ground_station=ground,
         source=source,
+        arm=arm,
     )
 
 

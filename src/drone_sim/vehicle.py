@@ -200,6 +200,7 @@ class Vehicle:
             self._radio()
             throttle = self.fc.update(self._estimate, self._fc_sticks, self.dt)
             self.sim.step(throttle)
+            self.fc.esc_current = self.sim.motor_current  # ESC telemetry
             if self.sim.events:
                 for t, text in self.sim.events:
                     if text.startswith(BROWNOUT):

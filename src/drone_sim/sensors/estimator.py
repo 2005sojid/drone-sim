@@ -213,6 +213,13 @@ class StateEstimator:
             vel_xy, pos_xy = self._gps(truth, dt)
         elif c.velocity_source == "flow":
             vel_xy, pos_xy = self._flow(truth, rot_err, dt)
+        elif c.velocity_source == "gps+flow":
+            # The EKF weighs each velocity by its noise: flow wins low down, GPS up high.
+            vel_g, pos_xy = self._gps(truth, dt)
+            vel_f, sigma_f = self._flow_sample(truth, rot_err, dt)
+            var_g = c.gps_vel_noise_mps**2
+            w = var_g / (var_g + sigma_f**2)
+            vel_xy = w * vel_f + (1.0 - w) * vel_g
         else:  # IMU only: no horizontal estimate; the FC does not use one (ANGLE / ALT_HOLD)
             vel_xy, pos_xy = truth.velocity[:2], truth.position[:2]
         if resting:  # zero-velocity update: standing still, the estimate knows it
@@ -240,13 +247,19 @@ class StateEstimator:
         return truth.velocity[:2] + vel_err, truth.position[:2] + pos_err
 
     def _flow(self, truth: DroneState, rot_err: np.ndarray, dt: float):
-        c = self.cfg
-        below = self._height_below(truth)
-        height = below + self.sensor_height  # of the sensor above what it looks at
         if truth.in_contact and float(np.linalg.norm(truth.velocity)) < ZUPT_SPEED_MPS:
             # On the floor or the dock: the drift holds (it was integrating 0.15 m/s of
             # out-of-focus noise: metres while it sat charging).
             return truth.velocity[:2].copy(), truth.position[:2] + self._flow_drift
+        vel_xy, _ = self._flow_sample(truth, rot_err, dt)
+        self._flow_drift += (vel_xy - truth.velocity[:2]) * dt  # integrated: it drifts
+        return vel_xy, truth.position[:2] + self._flow_drift
+
+    def _flow_sample(self, truth: DroneState, rot_err: np.ndarray, dt: float):
+        """The flow sensor's velocity (world x, y) and its error's size (m/s, 1 sigma)."""
+        c = self.cfg
+        below = self._height_below(truth)
+        height = below + self.sensor_height  # of the sensor above what it looks at
         if not self._rangefinder_ok(below):
             sigma = 0.5  # above the rangefinder's range the flow cannot be scaled
         elif height < c.flow_min_m:
@@ -257,5 +270,4 @@ class StateEstimator:
         # its *estimated* attitude, so the heading error rotates the velocity too.
         vel = (rot_err @ truth.velocity)[:2]
         vel_xy = vel + (self._flow_vel.step(dt) if dt else self._flow_vel.value) * sigma
-        self._flow_drift += (vel_xy - truth.velocity[:2]) * dt  # integrated: it drifts
-        return vel_xy, truth.position[:2] + self._flow_drift
+        return vel_xy, sigma

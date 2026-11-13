@@ -99,6 +99,12 @@ class VisionPipeline:
     def close(self) -> None:
         self.camera.close()
 
+    def result_period_s(self) -> float:
+        """How often a result can come at best, known before flying: the camera's frame
+        period or the computer's time for one frame, whichever is longer."""
+        ms = self.seeker.nominal_cost_ms(self.device, self.cam_cfg.resolution)
+        return max(1.0 / self.fps, ms / 1000.0)
+
     @property
     def where(self) -> str:
         return "onboard" if self.onboard else f"ground via {self.vehicle.cfg.link.type}"

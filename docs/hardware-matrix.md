@@ -98,8 +98,10 @@ would drag down whatever lens or sensor it was flown with.
   TFLM at its measured speed: 7 s a frame) YOLO-pico **never lands, 0 of 900** over both
   drones. It gets a detection 2–5 times a minute, each 7 s old, and loses the pad before the next
   one: 61 % were still searching at the 150 s limit, 30 % touched down 1–10 m off the pad,
-  and 80 of the 900 flew into a tree while searching (the missions do not see obstacles:
-  [status.md](status.md), gap 10). On the S3, P4 and Pi Zero
+  and 80 of the 900 flew into a tree while searching (the missions do not see obstacles).
+  *Since 2026-11-13 the landing refuses this combination before take-off (one result in
+  7 s, it needs one every 0.5 s), and the search stays within 5.5 m of the hint, so these
+  cells now end as an error instead of a flight: the numbers here are from before.* On the S3, P4 and Pi Zero
   YOLO-pico lands the micro 82–89 % within 15 cm in calm air, on the PC 89 % (means over
   the two cameras; with the stock camera the S3 gets 72 %); the 3S build 71–77 %, on the
   PC 80 %.

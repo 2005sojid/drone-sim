@@ -49,8 +49,10 @@ class TargetObservation:
 
 class ArucoDetector:
     """``marker_sizes``: id -> black-square edge (m). ``offsets``: id -> where the marker's
-    centre is in the target's frame (x, y, m); the target is then the point those offsets
-    are measured from (a dock's landing point), found from whichever marker is in view.
+    centre is in the target's frame (x, y, m; optionally z, its height above the target:
+    negative for a marker on the ground beside a box the target is on top of); the target
+    is then the point those offsets are measured from (a dock's landing point), found from
+    whichever marker is in view.
     Marker axes: x to the right of the printed sheet, y up it, as OpenCV's corner order
     defines them; the target frame is the marker's frame (a dock prints them unrotated)."""
 
@@ -58,10 +60,20 @@ class ArucoDetector:
         self,
         marker_sizes: dict[int, float],
         dictionary: int,
-        offsets: dict[int, tuple[float, float]] | None = None,
+        offsets: dict[int, tuple[float, ...]] | None = None,
+        prefer: tuple[int, ...] = (),
+        prefer_min_px: float = 26.0,
     ) -> None:
         self.marker_sizes = marker_sizes
         self.offsets = offsets or {}
+        self.prefer = prefer
+        # A small marker far away is found before its pose is any good (13 px: its corners
+        # a pixel off make it 15 % too far, flown: 20 cm at 1.5 m): prefer it from here.
+        self.prefer_min_px = prefer_min_px
+        # Where the object really sits (x, y) from where the other markers put it (it was
+        # placed by hand): learned while both are in view, applied when only the others
+        # are. Not its height: it stands on the ground, a known box height up.
+        self.bias: np.ndarray | None = None
         params = cv2.aruco.DetectorParameters()
         params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
         self.detector = cv2.aruco.ArucoDetector(
@@ -116,12 +128,31 @@ class ArucoDetector:
         detections = self.detect(frame)
         if not detections:
             return None
-        best = max(detections, key=lambda d: d.size_px)
-        offset = self.to_world_offset(frame, best)
-        yaw = None
-        if best.rotation_cam is not None:
-            r_wm = frame.attitude @ frame.cam_to_body @ best.rotation_cam  # marker -> world
-            yaw = float(np.arctan2(r_wm[1, 0], r_wm[0, 0]))
-            ox, oy = self.offsets.get(best.marker_id, (0.0, 0.0))
-            offset = offset - r_wm @ np.array([ox, oy, 0.0])
+        # A preferred marker when it is in view (one on the object itself: a marker beside
+        # it turns every degree of its pose error into ~7 mm per 40 cm of offset), else
+        # the largest in the picture.
+        chosen = [d for d in detections
+                  if d.marker_id in self.prefer and d.size_px >= self.prefer_min_px]  # fmt: skip
+        best = max(chosen or detections, key=lambda d: d.size_px)
+        offset, yaw = self._target(frame, best)
+        if self.prefer:
+            others = [d for d in detections if d.marker_id not in self.prefer]
+            if chosen and others:
+                ref, _ = self._target(frame, max(others, key=lambda d: d.size_px))
+                gap = np.array([offset[0] - ref[0], offset[1] - ref[1], 0.0])
+                self.bias = gap if self.bias is None else self.bias + 0.2 * (gap - self.bias)
+            elif best.marker_id not in self.prefer and self.bias is not None:
+                # (Not to the preferred marker's own reading when it is too small to be
+                # chosen but still the largest: the bias corrects the other markers.)
+                offset = offset + self.bias
         return TargetObservation(frame.t_capture, offset, best, yaw)
+
+    def _target(self, frame: Frame, det: MarkerDetection) -> tuple[np.ndarray, float | None]:
+        """The target relative to the drone (world axes) from one marker, and its heading."""
+        offset = self.to_world_offset(frame, det)
+        if det.rotation_cam is None:
+            return offset, None
+        r_wm = frame.attitude @ frame.cam_to_body @ det.rotation_cam  # marker -> world
+        yaw = float(np.arctan2(r_wm[1, 0], r_wm[0, 0]))
+        ox, oy, *oz = self.offsets.get(det.marker_id, (0.0, 0.0))
+        return offset - r_wm @ np.array([ox, oy, oz[0] if oz else 0.0]), yaw

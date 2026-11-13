@@ -2,7 +2,8 @@
 
 [Русская версия](status.ru.md)
 
-*Last updated 2026-11-12, after a six-way audit of what already existed.*
+*Last updated 2026-11-13: fixes from the audit's gap list, drone classes for autonomous
+work, a heavy-lift hexa, a drone with an arm.*
 
 ## In one paragraph
 
@@ -28,13 +29,16 @@ datasheets, **[E]** an engineering estimate, **untested** not run on anything re
 | Flight controller (modes, failsafes, landing detector) | works; modelled on ArduPilot, Betaflight and PX4, **not their code** | the rules are from their documentation; the gains are derived, not tuned on a real drone | [how-it-works.md](how-it-works.md), section 6 |
 | Sensors (flow, ToF, baro, GPS, IMU) | the errors of the fused estimate, not raw sensors through an EKF | [DS] / [E] | [how-it-works.md](how-it-works.md), section 7 |
 | Precision landing on an ArUco marker | works | median 5–8 cm calm, 12–16 cm in 5 m/s (10 landings each); the micro over 50: 7 cm, 90 % within 13 cm | [precision-landing.md](precision-landing.md) |
-| **Charging dock** (the goal) | works; recommended design: copper strips, drone turned 30° | charges in 49/50 flights in simulated rooms (the one crash: below); untested in reality | [dock.md](dock.md) |
+| **Charging dock** (the goal) | works; recommended design: copper strips, drone turned 30°; a second landing when the first does not charge (the charger's CHRG pin) | charges in 50/50 flights in simulated rooms (49/50 at the first landing); untested in reality | [dock.md](dock.md) |
 | Vision: classical CV vs YOLO | works; YOLO trained on simulator frames only; YOLO is too slow on a classic ESP32 (S3 and up work) | untested on real camera images | [vision.md](vision.md) |
 | Compute timing (ESP32, S3, P4, Pi, Hailo, Jetson) | from published benchmarks | [DS] / [E]; int8 accuracy, thermal throttling not modelled | [validation.md](validation.md) |
 | Constructor (`drone-sim build`) | works: checks, ranges, test flight, profile, pin map, wiring, safety | thrust ±10–25 % for unmeasured parts; one crude independent test (A2212: +24 %) | [constructor.md](constructor.md) |
 | Hardware sourcing (Tashkent shops) | researched 2026-11-05 | prices and stock change | [hardware-sourcing.md](hardware-sourcing.md) |
 | Worlds (house, apartment, rooms, yards) | works | rendering is MuJoCo's: no reflections, no lens glare | [worlds.md](worlds.md) |
 | Your own room from a YAML + a floor photo | works | | [real-world.md](real-world.md) |
+| Drone classes for autonomous work (`drone-sim classes`, `drone-sim ai`) | works: five classes, micro to heavy-lift, the cheapest onboard computer for each job | from published AI timings, each tagged by source; jobs judged one at a time; accuracy not scored | [drone-classes.md](drone-classes.md) |
+| Heavy-lift hexa, a stopped motor | works: PX4-style detection from ESC current, flies on four with 2 kg | motor + prop on T-Motor's test table [DS]; frame mass [E] | [drone-classes.md](drone-classes.md#the-heavy-hexa-and-a-stopped-motor) |
+| Drone with an arm (`drone-sim pick`) | picks up a 250 g box: 49/50 calm, 34/50 in 1 m/s, **2/50 in 2 m/s, 0/50 in 3 m/s**; does not put it down yet | servos from datasheets [DS], claw and links [E]; untested in reality | [manipulator.md](manipulator.md) |
 | FS-i6 → USB dongle firmware | written, its decoding tested | **untested on a board** | [firmware/ibus_usb_dongle](../firmware/ibus_usb_dongle/README.md) |
 
 ## What the 2026-11-12 audit changed
@@ -68,6 +72,26 @@ in wind went from 4/10 to 9/10. The hardware matrix (13 500 landings, 50 per com
 900 to 0; the rest moved at most 10 points on average, mostly up in wind, and the
 recommendations stand (wide lens, ArUco, flow on the 3S build).
 
+## What changed on 2026-11-13
+
+| Gap (2026-11-12) | Now |
+|---|---|
+| No retry after a landing that does not charge | the drone reads the charger's CHRG pin; no charge current: takes off and lands again, up to twice. First landing → with the retry, same flights: strips_aligned 49 → 50 of 50, rigid feet 32 → 50, plates 30 → 45 ([dock.md](dock.md)) |
+| A failed motor not handled | PX4's detection from the ESCs' current and its allocation without the motor (and the opposite one) on the new heavy hexa; a quad still cannot ([drone-classes.md](drone-classes.md)) |
+| Flying to the marker had no time limit | no 0.5 m closer in 20 s: lands in place |
+| The search spiral grew to ~40 m | stays within 3 × the hint's error + 1 m |
+| A vision pipeline too slow to land was flown anyway | refused before take-off, naming the detector and the computer |
+
+New: drone classes with the least onboard computer for each job, from a catalogue of
+published AI timings (detection, segmentation, depth, SLAM, language models); a heavy
+hexa; a quad with a servo arm that picks up a box, aiming its claw with the drone's tilt
+and correcting the flight controller's velocity error with its camera (calm: 42 → 49 of 50
+on fresh seeds). An independent code review raised eight points, each checked here: six were
+bugs and are fixed (those a unit test can catch got one that fails on the code before);
+one was half right (PX4 does stop the motor opposite a failed one, but ours idled instead
+of stopping: fixed); one was a misreading (the slow-vision refusal is meant as a lower
+bound: now said so).
+
 ## Known gaps, most important first
 
 1. **No real measurement yet.** The whole chain is unvalidated against a real drone. The
@@ -80,17 +104,18 @@ recommendations stand (wide lens, ArUco, flow on the 3S build).
    the estimator's output).
 5. **Vision models never saw a real image.** Int8 quantisation, rolling shutter and the
    age of a frame on a busy board are not modelled.
-6. **No retry after a landing that does not charge** (the TP4056 CHRG pin is not read).
-7. **A failed motor** is not handled (on a quad nothing can be: it falls).
-8. **Flying to the marker has no time limit.** The search (90 s) and the settling over
-   the marker (60 s) give up and land in place, but in a headwind stronger than the drone
-   can fly only the battery failsafe ends the flight (as ArduPilot's RTL).
-9. **The micro overshoots the dock's hold height** with its slow (72 ms) motors, into
+6. **The arm drone grasps only in calm or light air** (≤ 1 m/s): from 2 m/s gusts push
+   the claw out of the 1.8 cm it must hold before reaching, faster than the flight
+   controller brings it back, on any computer ([manipulator.md](manipulator.md)).
+7. **A failed motor on a quad** cannot be handled (it falls); the hexa flies on.
+8. **The micro overshoots the dock's hold height** with its slow (72 ms) motors, into
    the range where its flow sensor is out of focus: 1 crash in 50 flights (one room). A
    slow-down fixed that room, broke another and changed nothing over 200 fresh flights,
    so it was left out ([dock.md](dock.md)).
-10. **The missions do not see obstacles.** A long search at 8 m in the field can end in a
-   tree: 80 of the 900 matrix flights with YOLO on a classic ESP32 (7 s a frame) did.
+9. **The missions do not see obstacles.** The search now stays within 3 × the hint's
+   error + 1 m (5.5 m for GPS), and too slow a vision pipeline is refused before take-off
+   (YOLO on a classic ESP32 searched until it hit a tree: 80 of 900 matrix flights), but
+   nothing stops it flying into something on the way.
 
 ## What to do next (suggested order)
 

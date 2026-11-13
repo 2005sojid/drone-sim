@@ -75,6 +75,23 @@ TAKEOFF ─► GOTO (GPS hint, ±1.5 m) ─► SEARCH (square spiral) ─► ALI
 - **LOST.** If the marker is lost for 1 s, the drone stops descending. After 2 s it climbs
   to see more, and after 10 s it searches again. After three failed re-searches it lands
   in place.
+- **Limits, so a failed landing ends instead of flying on.**
+  - **The search stays near the hint:** within 3 × the hint's error + 1 m of odometry
+    drift (5.5 m for a ±1.5 m GPS hint; `search_radius_m`). The spiral used to grow to
+    ~40 m at 8 m of height and fly into trees. When the area is covered without a
+    sighting it is flown again from the hint, until the 90 s search timeout lands it in
+    place.
+  - **Flying to the hint:** no 0.5 m closer in 20 s (a headwind the drone cannot beat)
+    → land in place (`progress_timeout_s`), instead of hanging there until the battery
+    failsafe.
+  - **Settling over the pad:** 60 s, then land in place (unchanged).
+- **Too slow a vision pipeline is refused before take-off.** The mission counts the
+  marker lost after 1 s without a result, so it needs one at least every 0.5 s; a
+  detector and computer that cannot deliver that (YOLO on a classic ESP32: one result in
+  7 s) raise an error naming both, instead of searching until something ends the flight.
+  It refuses only what surely cannot work: a network's or ArUco's time per frame is
+  fixed, but a classical detector is timed on an empty frame, a lower bound (a busy
+  picture takes longer, and that shows in flight, not before it).
 
 ## What the simulator taught us (and what it will teach you)
 

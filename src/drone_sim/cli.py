@@ -554,6 +554,54 @@ def cmd_cv_bench(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_classes(args: argparse.Namespace) -> int:
+    """Drone classes for autonomous work and the least computer each one needs."""
+    from drone_sim.autonomy.classes import CLASSES, report
+
+    bad = [k for k in args.classes if k not in CLASSES]
+    if bad:
+        print(f"unknown class {', '.join(bad)}: choose from {', '.join(CLASSES)}")
+        return 2
+    print(report(args.classes or None))
+    return 0
+
+
+def cmd_pick(args: argparse.Namespace) -> int:
+    """Pick up a box with the arm: headless flights, one line each."""
+    from drone_sim.missions.pickup import Cargo, fly_pickup
+
+    cargo = Cargo(mass_g=args.cargo_g)
+    picked = 0
+    for i in range(args.runs):
+        seed = args.seed + i
+        r = fly_pickup(args.profile, seed=seed, wind_mps=args.wind, cargo=cargo,
+                       sensors=args.sensors, detector=args.detector)  # fmt: skip
+        picked += r.picked
+        print(f"seed {seed}: {r.summary()}")
+        if args.runs == 1:
+            for t, msg in r.log:
+                print(f"  {t:6.1f} s  {msg}")
+    if args.runs > 1:
+        print(f"picked {picked} of {args.runs}")
+    if not picked:
+        print("no run picked the box up")
+        return 3
+    return 0
+
+
+def cmd_ai(args: argparse.Namespace) -> int:
+    """Which AI models run on which drone computer, from published benchmarks."""
+    from drone_sim.autonomy.catalog import BOARDS, TASKS, format_table
+
+    for name, known in (("board", BOARDS), ("task", TASKS)):
+        bad = [k for k in getattr(args, name + "s") or () if k not in known]
+        if bad:
+            print(f"unknown {name} {', '.join(bad)}: choose from {', '.join(known)}")
+            return 2
+    print(format_table(args.boards, args.tasks))
+    return 0
+
+
 def cmd_profiles(_: argparse.Namespace) -> int:
     for name in list_profiles():
         cfg = load_profile(name)
@@ -904,6 +952,33 @@ def build_parser() -> argparse.ArgumentParser:
         help="which ones (default: the four helipad detectors); your own: path/to/model.onnx",
     )
     bench.set_defaults(func=cmd_cv_bench)
+
+    cl = sub.add_parser(
+        "classes",
+        help="drone classes for autonomous work (micro to heavy-lift): what each must see, "
+        "which computers can, the minimum",
+    )
+    cl.add_argument("classes", nargs="*", help="micro, small, mid, arm, heavy (default: all)")
+    cl.set_defaults(func=cmd_classes)
+
+    pk = sub.add_parser(
+        "pick", help="pick up a box with the drone's arm (servos and grip simulated)"
+    )
+    pk.add_argument("--profile", default="quad450_arm", help="a profile with an 'arm' section")
+    pk.add_argument("--seed", type=int, default=0)
+    pk.add_argument("--runs", type=int, default=1)
+    pk.add_argument("--wind", type=float, default=0.0, help="m/s at 10 m, gusty")
+    pk.add_argument("--cargo-g", type=float, default=250.0, help="the box's mass")
+    pk.add_argument("--sensors", default="realistic", choices=("realistic", "ideal"))
+    pk.add_argument("--detector", default="aruco", choices=("aruco",))
+    pk.set_defaults(func=cmd_pick)
+
+    ai = sub.add_parser(
+        "ai", help="published AI model timings on drone computers (vision, depth, LLMs)"
+    )
+    ai.add_argument("--boards", nargs="+", help="e.g. pi5_hailo8l orin_nano (default: all)")
+    ai.add_argument("--tasks", nargs="+", help="e.g. detect depth llm (default: all)")
+    ai.set_defaults(func=cmd_ai)
 
     prof = sub.add_parser("profiles", help="list shipped drone profiles")
     prof.set_defaults(func=cmd_profiles)

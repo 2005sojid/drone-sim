@@ -101,7 +101,12 @@ def test_mixer_respects_limits_under_saturation(cfg):
     mixer = Mixer(af, rotor, cfg.fc.idle_throttle)
     v = cfg.battery.cells * 3.8
     _, f_max = mixer.thrust_limits(v)
-    u, info = mixer.mix(4 * f_max, np.array([10.0, -10.0, 5.0]), v)
+    all_out = af.motor_count * f_max  # every motor flat out
+    # Roll / pitch torque beyond what the frame can give (all motors on one side at full
+    # thrust, at the arm's length, is more than any layout has): 10 N*m on the 450 quad,
+    # 45 on the heavy hexa.
+    rp = 5.0 * af.arm_length * f_max
+    u, info = mixer.mix(all_out, np.array([rp, -rp, 5.0]), v)
     assert np.all(u <= 1.0) and np.all(u >= cfg.fc.idle_throttle)
     assert np.all(info["thrusts"] <= f_max + 1e-9)
     assert info["rp_scale"] < 1.0
@@ -134,8 +139,9 @@ def test_a_table_under_the_rotors_gives_ground_effect(cfg):
     # Beside the table at the same height: the floor's alone, as before.
     beside = _factor(sim, 2.0, 0.75 + r)
     assert np.array_equal(beside, ground_effect_factor(np.full(sim.n, 0.75 + r), r))
-    # High over the table: nothing.
-    assert np.array_equal(_factor(sim, 0.0, 1.5), ground_effect_factor(np.full(sim.n, 1.5), r))
+    # High over the table (more than four rotor radii, the cut-off): nothing.
+    high = max(1.5, 0.75 + 4.5 * r)  # 15" props reach 0.76 m
+    assert np.array_equal(_factor(sim, 0.0, high), ground_effect_factor(np.full(sim.n, high), r))
 
 
 def test_drawn_meshes_and_thin_boards_change_nothing(cfg):
@@ -154,6 +160,8 @@ def test_a_hover_over_a_table_needs_less_throttle(cfg):
     sim = _table_sim(cfg)
     r = sim.rotors.radius
     above = max(1.2 * r, sim.airframe.rest_height + 0.01)  # the legs clear the top
+    if ground_effect_factor(np.array(above), r) < 1.02:  # the bound asserted below
+        pytest.skip("its legs hold the props too high over the table (the arm drone's 270 mm)")
     lifts, heights = [], []
     for x in (0.0, 2.0):
         sim.reset()
